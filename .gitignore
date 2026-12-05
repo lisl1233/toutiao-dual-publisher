@@ -1,0 +1,13 @@
+# 忽略本地虚拟环境与缓存
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# 彻底忽略本地隐私配置、API Key、两个头条号的登录 Cookie 及生成记录
+data/
+.env
+*.log
+
+# 忽略一次性迁移脚本自身
+fix_and_init_git.py

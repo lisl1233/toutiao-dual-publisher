@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>今日头条双号 Deep Research 投递工作台</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-badge">双号隔离引擎</span>
+      <h1>今日头条 Deep Research 投递工作台</h1>
+    </div>
+    <div class="topbar-actions">
+      <button id="btnOpenSettings" class="btn btn-outline">全局与模型设置</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Step 0: Select Target Account -->
+    <section class="panel">
+      <div class="section-header">
+        <div>
+          <span class="step-pill">第 1 步</span>
+          <h2>选择本次要投递的今日头条号（独立赛道与独立 Cookie）</h2>
+        </div>
+        <span id="selectedAccountBanner" class="target-banner">当前选中：头条 1 号</span>
+      </div>
+
+      <div class="accounts-grid">
+        <div class="account-card active" data-account="account_1" id="card_account_1">
+          <div class="account-card-top">
+            <div>
+              <div class="account-radio-row">
+                <span class="radio-dot"></span>
+                <h3 id="name_account_1">头条 1 号</h3>
+              </div>
+              <p class="account-niche" id="niche_account_1">赛道 A</p>
+            </div>
+            <span class="session-badge" id="badge_account_1">检测中</span>
+          </div>
+          <p class="account-persona" id="persona_account_1"></p>
+          <div class="account-actions">
+            <button class="btn btn-sm btn-secondary" data-login="account_1">扫码登录 / 更新状态</button>
+            <button class="btn btn-sm btn-ghost" data-edit-account="account_1">编辑赛道与文风</button>
+          </div>
+        </div>
+
+        <div class="account-card" data-account="account_2" id="card_account_2">
+          <div class="account-card-top">
+            <div>
+              <div class="account-radio-row">
+                <span class="radio-dot"></span>
+                <h3 id="name_account_2">头条 2 号</h3>
+              </div>
+              <p class="account-niche" id="niche_account_2">赛道 B</p>
+            </div>
+            <span class="session-badge" id="badge_account_2">检测中</span>
+          </div>
+          <p class="account-persona" id="persona_account_2"></p>
+          <div class="account-actions">
+            <button class="btn btn-sm btn-secondary" data-login="account_2">扫码登录 / 更新状态</button>
+            <button class="btn btn-sm btn-ghost" data-edit-account="account_2">编辑赛道与文风</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Step 1: Input Deep Research Document -->
+    <section class="panel">
+      <div class="section-header">
+        <div>
+          <span class="step-pill">第 2 步</span>
+          <h2>导入 Gemini Deep Research 调研文档</h2>
+        </div>
+        <span id="docCharCounter" class="muted-meta">当前 0 字</span>
+      </div>
+
+      <div class="input-split">
+        <div id="dropZone" class="drop-zone">
+          <input type="file" id="fileInput" accept=".docx,.md,.markdown,.txt" hidden />
+          <div class="drop-icon">📄</div>
+          <p class="drop-title">拖拽 Word (.docx) / Markdown (.md) / TXT 到此处</p>
+          <p class="drop-sub">或 <button type="button" id="btnPickFile" class="link-btn">点击选择本地文件</button>，自动提取正文与数据表格</p>
+          <div id="fileParsedInfo" class="file-parsed-pill hidden"></div>
+        </div>
+
+        <div class="paste-zone">
+          <textarea
+            id="rawTextInput"
+            placeholder="也可以直接在这里 Ctrl+V 粘贴 Gemini Deep Research 生成的完整调研报告全文（软件会自动剥离引用网址角标、提炼核心结论并按所选头条号风格重塑排版）..."
+          ></textarea>
+        </div>
+      </div>
+
+      <div class="rewrite-toolbar">
+        <div class="field-inline">
+          <label for="wordRangeSelect">目标篇幅</label>
+          <select id="wordRangeSelect">
+            <option value="1200-1600">1200-1600 字（轻快易读）</option>
+            <option value="1600-2400" selected>1600-2400 字（头条深度黄金篇幅）</option>
+            <option value="2400-3200">2400-3200 字（重磅长文拆解）</option>
+          </select>
+        </div>
+
+        <div class="field-inline">
+          <label class="checkbox-label">
+            <input type="checkbox" id="chkAutoImages" checked />
+            自动配封面图与正文插图
+          </label>
+          <select id="imageCountSelect">
+            <option value="3" selected>共 3 张（适配三图封面+插图）</option>
+            <option value="2">共 2 张（1封面 + 1插图）</option>
+            <option value="4">共 4 张（1封面 + 3插图）</option>
+          </select>
+        </div>
+
+        <div class="field-inline grow">
+          <input
+            type="text"
+            id="extraNoteInput"
+            placeholder="本篇额外改写叮嘱（选填，例如：重点突出后半部分成本对比数据）"
+          />
+        </div>
+
+        <button id="btnStartRewrite" class="btn btn-primary btn-lg">
+          按【头条 1 号】风格改写并配图
+        </button>
+      </div>
+    </section>
+
+    <!-- Step 2: Visual Preview & Delivery -->
+    <section id="previewSection" class="panel hidden">
+      <div class="section-header">
+        <div>
+          <span class="step-pill">第 3 步</span>
+          <h2>图文审校微调与一键投递</h2>
+        </div>
+        <span id="rewriteStatsMeta" class="muted-meta"></span>
+      </div>
+
+      <!-- Title & Backup Titles -->
+      <div class="editor-block">
+        <div class="label-row">
+          <label for="articleTitleInput">今日头条主标题（建议 18-28 字，上限 30 字）</label>
+          <span id="titleLenBadge" class="char-badge">0 / 30</span>
+        </div>
+        <input type="text" id="articleTitleInput" maxlength="30" class="title-input" />
+        <div id="backupTitlesBar" class="backup-titles"></div>
+      </div>
+
+      <!-- Cover Preview Card -->
+      <div class="cover-preview-card" id="coverCard">
+        <div class="cover-img-wrap">
+          <img id="coverPreviewImg" src="" alt="封面图预览" />
+        </div>
+        <div class="cover-controls">
+          <h4>封面主图（16:9 高清裁切）</h4>
+          <p class="muted-small">用于头条单大图封面或三图封面首图；支持修改英文画面描述重新生成，或直接换成本地图片。</p>
+          <textarea id="coverPromptInput" rows="2" placeholder="英文画面描述 (Prompt)"></textarea>
+          <div class="img-btn-row">
+            <button type="button" id="btnRedrawCover" class="btn btn-sm btn-secondary">AI 重绘封面</button>
+            <label class="btn btn-sm btn-outline file-btn-label">
+              上传本地图替换
+              <input type="file" id="uploadCoverInput" accept="image/*" hidden />
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <!-- Article Sections List -->
+      <div id="sectionsContainer" class="sections-list"></div>
+
+      <!-- Publish Action Bar -->
+      <div class="deliver-bar">
+        <div class="deliver-options">
+          <div class="field-inline">
+            <label for="coverStyleSelect">头条封面布局</label>
+            <select id="coverStyleSelect">
+              <option value="triple" selected>展示三图封面（推荐）</option>
+              <option value="single">展示单大图封面</option>
+            </select>
+          </div>
+
+          <label class="checkbox-label">
+            <input type="checkbox" id="chkKeepBrowser" checked />
+            投递后保留浏览器窗口 25 秒供现场核对
+          </label>
+
+          <label class="checkbox-label" title="可选开关：开启后脚本会自动寻找并勾选头条后台的 AI 创作声明">
+            <input type="checkbox" id="chkAiDeclaration" />
+            勾选「AI 创作声明」（可选）
+          </label>
+        </div>
+
+        <div class="deliver-buttons">
+          <button id="btnSaveDraft" class="btn btn-primary btn-lg">
+            存入【头条 1 号】草稿箱预览（默认推荐）
+          </button>
+          <button id="btnDirectPublish" class="btn btn-danger btn-lg">
+            一键正式发布至【头条 1 号】
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Live Console Logs -->
+    <section class="panel log-panel">
+      <div class="section-header compact">
+        <h3>实时执行日志</h3>
+        <button id="btnClearLogs" class="btn btn-sm btn-ghost">清空视图</button>
+      </div>
+      <div id="logBox" class="log-box"></div>
+    </section>
+  </main>
+
+  <!-- Modal: Global & Model Settings -->
+  <div id="settingsModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>全局模型与网络配置</h3>
+        <button type="button" class="close-btn" data-close="settingsModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-group">
+          <label>改写大模型通道</label>
+          <select id="cfgLlmProvider">
+            <option value="gemini">Google Gemini 官方接口（推荐）</option>
+            <option value="openai_compatible">OpenAI 兼容接口（DeepSeek / 硅基流动 / 中转站）</option>
+          </select>
+        </div>
+
+        <div id="geminiCfgGroup">
+          <div class="form-group">
+            <label>Gemini API Key</label>
+            <input type="password" id="cfgGeminiKey" placeholder="AIzaSy..." />
+          </div>
+          <div class="form-group">
+            <label>Gemini 模型名称</label>
+            <select id="cfgGeminiModel">
+              <option value="gemini-2.5-pro">gemini-2.5-pro（深度长文改写最佳）</option>
+              <option value="gemini-2.5-flash">gemini-2.5-flash（速度极快、省配额）</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="openaiCfgGroup" class="hidden">
+          <div class="form-group">
+            <label>兼容接口 Base URL</label>
+            <input type="text" id="cfgOpenaiBase" placeholder="https://api.deepseek.com/v1" />
+          </div>
+          <div class="form-group">
+            <label>兼容接口 API Key</label>
+            <input type="password" id="cfgOpenaiKey" placeholder="sk-..." />
+          </div>
+          <div class="form-group">
+            <label>模型名称</label>
+            <input type="text" id="cfgOpenaiModel" placeholder="deepseek-chat" />
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label>自动配图来源策略</label>
+          <select id="cfgImageProvider">
+            <option value="auto">智能自动（优先 Gemini/Flux AI 生图 → 免版权图库 → 杂志风封面兜底）</option>
+            <option value="pollinations">免 Key AI 实时生图 (Flux 16:9)</option>
+            <option value="wikimedia">真实摄影图库检索</option>
+            <option value="card">纯本地杂志排版卡片</option>
+          </select>
+        </div>
+
+        <div class="form-group">
+          <label>海外接口本地代理地址（选填，仅用于连 Gemini / 生图，访问今日头条始终强制国内直连防风控）</label>
+          <input type="text" id="cfgProxyUrl" placeholder="例如 http://127.0.0.1:7890（使用 DeepSeek 或全局 TUN 模式可留空）" />
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" data-close="settingsModal">取消</button>
+        <button type="button" id="btnSaveGlobalSettings" class="btn btn-primary">保存配置</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Edit Account Niche & Persona -->
+  <div id="accountModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="accountModalTitle">编辑头条号定位与改写人设</h3>
+        <button type="button" class="close-btn" data-close="accountModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="editAccountId" />
+        <div class="form-group">
+          <label>账号备注名称（方便你在界面上一眼区分）</label>
+          <input type="text" id="editAccountName" placeholder="例如：头条 1 号（国际货代与外贸观察）" />
+        </div>
+        <div class="form-group">
+          <label>所属垂直赛道</label>
+          <input type="text" id="editAccountNiche" placeholder="例如：跨境物流、外贸趋势与出海商业解读" />
+        </div>
+        <div class="form-group">
+          <label>专属改写人设与文风指令</label>
+          <textarea id="editAccountPersona" rows="4" placeholder="描述该账号说话的语气、读者群体与切入习惯..."></textarea>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" data-close="accountModal">取消</button>
+        <button type="button" id="btnSaveAccountModal" class="btn btn-primary">保存该号设置</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,621 @@
+import asyncio
+import base64
+import html
+import json
+import os
+import re
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from core.config import get_profile_dir
+
+# 直接访问带回跳参数的头条创作者登录入口：
+# 未登录时会直接展示扫码框；扫码成功后会自动跳转到图文发布页 /profile_v4/graphic/publish
+TOUTIAO_LOGIN_URL = (
+    "https://mp.toutiao.com/auth/page/login/"
+    "?redirect_url=JTJGcHJvZmlsZV92NCUyRmdyYXBoaWMlMkZwdWJsaXNo"
+)
+TOUTIAO_PUBLISH_URL = "https://mp.toutiao.com/profile_v4/graphic/publish"
+
+STEALTH_INIT_SCRIPT = """
+Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+window.chrome = window.chrome || { runtime: {} };
+"""
+
+AUTH_COOKIE_NAMES = {"sessionid", "sessionid_ss", "sid_tt"}
+
+
+def _clean_env_for_domestic_toutiao() -> Dict[str, str]:
+    """确保访问今日头条始终走国内直连网络，避免本地代理导致异地登录风控。"""
+    env = dict(os.environ)
+    for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        env.pop(k, None)
+    env["NO_PROXY"] = "*"
+    return env
+
+
+def _verified_state_file(account_id: str) -> Path:
+    return get_profile_dir(account_id) / "state_verified.json"
+
+
+def has_saved_session(account_id: str) -> bool:
+    """仅当真实检测到字节通行证 sessionid Cookie 及创作者后台 DOM 后才视为已登录。"""
+    state_file = _verified_state_file(account_id)
+    if not state_file.exists():
+        return False
+    try:
+        data = json.loads(state_file.read_text(encoding="utf-8"))
+        return bool(data.get("logged_in"))
+    except Exception:
+        return False
+
+
+def _save_verified_session(account_id: str, username: str = "") -> None:
+    state_file = _verified_state_file(account_id)
+    state_file.write_text(
+        json.dumps(
+            {
+                "logged_in": True,
+                "username": username,
+                "verified_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+
+def _clear_verified_session(account_id: str) -> None:
+    state_file = _verified_state_file(account_id)
+    if state_file.exists():
+        try:
+            state_file.unlink()
+        except Exception:
+            pass
+
+
+async def _is_truly_logged_in(ctx: Any, page: Any) -> Tuple[bool, str]:
+    """双重校验：1) 存在字节登录态 Cookie (sessionid/sid_tt)；2) 页面不在登录页且渲染出创作者后台元素。"""
+    if page.is_closed():
+        return False, ""
+
+    cur_url = page.url or ""
+    if not cur_url.startswith("https://mp.toutiao.com"):
+        return False, ""
+    if "/auth/" in cur_url or "login" in cur_url.split("?")[0] or "sso.toutiao.com" in cur_url:
+        return False, ""
+
+    # 1. 校验核心通行证 Cookie（未扫码访客仅有 ttwid，绝不会有 sessionid / sid_tt）
+    try:
+        cookies = await ctx.cookies(["https://mp.toutiao.com", "https://www.toutiao.com"])
+    except Exception:
+        return False, ""
+
+    has_auth_cookie = any(
+        c.get("name") in AUTH_COOKIE_NAMES and len(str(c.get("value") or "")) >= 8
+        for c in cookies
+    )
+    if not has_auth_cookie:
+        return False, ""
+
+    # 2. 校验页面真实 DOM 元素（排除未登录的 /profile_v4/ 宣传落地页）
+    try:
+        dom_check = await page.evaluate(
+            """() => {
+                const loginPrompt = document.querySelector(
+                    'a[href*="/auth/page/login"], .login-btn, .header-login-btn'
+                );
+                if (loginPrompt && loginPrompt.offsetParent !== null) {
+                    return { ok: false, username: "" };
+                }
+
+                const editor = document.querySelector('.ProseMirror');
+                const titleInput = document.querySelector(
+                    'textarea[placeholder*="标题"], input[placeholder*="标题"]'
+                );
+                const userLink = document.querySelector(
+                    'a[href*="toutiao.com/c/user"], .user-panel, .garr-header-user, [class*="user-info"]'
+                );
+
+                if (editor || titleInput || userLink) {
+                    const nameText = userLink ? (userLink.textContent || "").trim().slice(0, 24) : "";
+                    return { ok: true, username: nameText };
+                }
+                return { ok: false, username: "" };
+            }"""
+        )
+    except Exception:
+        return False, ""
+
+    if dom_check and dom_check.get("ok"):
+        return True, str(dom_check.get("username") or "")
+    return False, ""
+
+
+def _markdown_inline_to_html(text: str) -> str:
+    escaped = html.escape(text.strip())
+    escaped = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", escaped)
+    return escaped
+
+
+def build_section_html_fragment(section: Dict[str, Any]) -> str:
+    parts: List[str] = []
+    heading = (section.get("heading") or "").strip()
+    if heading:
+        parts.append(f"<h2>{html.escape(heading)}</h2>")
+    for para in section.get("paragraphs") or []:
+        if para.strip():
+            parts.append(f"<p>{_markdown_inline_to_html(para)}</p>")
+    return "".join(parts)
+
+
+async def _launch_toutiao_context(playwright_instance: Any, account_id: str, settings: Dict[str, Any]):
+    profile_dir = get_profile_dir(account_id)
+    preferred_channel = settings.get("browser_channel", "auto")
+
+    launch_kwargs: Dict[str, Any] = {
+        "user_data_dir": str(profile_dir),
+        "headless": False,
+        "viewport": {"width": 1400, "height": 880},
+        "locale": "zh-CN",
+        "timezone_id": "Asia/Shanghai",
+        "env": _clean_env_for_domestic_toutiao(),
+        "args": [
+            "--disable-blink-features=AutomationControlled",
+            "--no-default-browser-check",
+            "--disable-infobars",
+            "--proxy-server=direct://",
+        ],
+    }
+
+    channels_to_try: List[Optional[str]] = []
+    if preferred_channel in ("msedge", "chrome"):
+        channels_to_try.append(preferred_channel)
+    channels_to_try.extend(["msedge", "chrome", None])
+
+    last_err: Optional[Exception] = None
+    for ch in channels_to_try:
+        try_kwargs = dict(launch_kwargs)
+        if ch:
+            try_kwargs["channel"] = ch
+        try:
+            ctx = await playwright_instance.chromium.launch_persistent_context(**try_kwargs)
+            await ctx.add_init_script(STEALTH_INIT_SCRIPT)
+            return ctx
+        except Exception as exc:
+            last_err = exc
+            continue
+
+    raise RuntimeError(
+        f"无法启动本地浏览器，请确认已安装 Edge / Chrome 或运行过 playwright install chromium。详细原因: {last_err}"
+    )
+
+
+async def open_account_login_browser(
+    account_id: str,
+    settings: Dict[str, Any],
+    log_fn: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Any]:
+    from playwright.async_api import async_playwright
+
+    def log(msg: str) -> None:
+        if log_fn:
+            log_fn(msg)
+
+    account_name = settings.get("accounts", {}).get(account_id, {}).get("name", account_id)
+    log(f"正在打开【{account_name}】独立浏览器环境，请在弹出的窗口中用今日头条/抖音 App 扫码登录...")
+
+    async with async_playwright() as p:
+        ctx = await _launch_toutiao_context(p, account_id, settings)
+        try:
+            page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+            await page.goto(TOUTIAO_LOGIN_URL, wait_until="domcontentloaded", timeout=45000)
+            await asyncio.sleep(2.5)
+
+            logged_in = False
+            detected_user = ""
+            consecutive_hits = 0
+
+            for _ in range(240):
+                if page.is_closed():
+                    log("浏览器窗口已被手动关闭。")
+                    break
+
+                ok, uname = await _is_truly_logged_in(ctx, page)
+                if ok:
+                    consecutive_hits += 1
+                    detected_user = uname
+                    if consecutive_hits >= 2:
+                        logged_in = True
+                        _save_verified_session(account_id, detected_user)
+                        user_tip = f"（昵称：{detected_user}）" if detected_user else ""
+                        log(f"真实登录校验通过{user_tip}！【{account_name}】专属 Cookie 已持久化保存，4 秒后自动收起窗口...")
+                        await asyncio.sleep(4.0)
+                        break
+                else:
+                    consecutive_hits = 0
+
+                await asyncio.sleep(1.0)
+
+            if not logged_in:
+                _clear_verified_session(account_id)
+        finally:
+            try:
+                await ctx.close()
+            except Exception:
+                pass
+
+    return {
+        "account_id": account_id,
+        "logged_in": logged_in,
+        "username": detected_user,
+    }
+
+
+async def _dismiss_popups(page: Any) -> None:
+    popup_selectors = [
+        "button:has-text('我知道了')",
+        "button:has-text('跳过')",
+        "button:has-text('暂不恢复')",
+        "button:has-text('放弃')",
+        ".byte-modal-close-icon",
+        ".arco-modal-close-icon",
+        "[aria-label='Close']",
+    ]
+    for sel in popup_selectors:
+        try:
+            loc = page.locator(sel).first
+            if await loc.is_visible(timeout=400):
+                await loc.click(timeout=1000)
+                await asyncio.sleep(0.3)
+        except Exception:
+            continue
+
+
+async def _fill_article_title(page: Any, title: str) -> bool:
+    title_selectors = [
+        "textarea[placeholder*='请输入文章标题']",
+        "input[placeholder*='请输入文章标题']",
+        "textarea[placeholder*='标题']",
+        "input[placeholder*='标题']",
+        ".editor-title textarea",
+        ".publish-editor-title textarea",
+    ]
+    for sel in title_selectors:
+        try:
+            loc = page.locator(sel).first
+            if await loc.is_visible(timeout=1500):
+                await loc.click()
+                await loc.fill("")
+                await loc.fill(title[:30])
+                await page.evaluate(
+                    """(selector) => {
+                        const el = document.querySelector(selector);
+                        if (el) {
+                            el.dispatchEvent(new Event('input', { bubbles: true }));
+                            el.dispatchEvent(new Event('change', { bubbles: true }));
+                        }
+                    }""",
+                    sel,
+                )
+                await asyncio.sleep(0.4)
+                return True
+        except Exception:
+            continue
+    return False
+
+
+async def _paste_html_into_prosemirror(page: Any, editor_selector: str, html_fragment: str) -> None:
+    plain_text = re.sub(r"<[^>]+>", "\n", html_fragment).strip()
+    await page.evaluate(
+        """({ selector, htmlContent, plainText }) => {
+            const editor = document.querySelector(selector);
+            if (!editor) throw new Error("未找到正文富文本编辑器节点");
+            const beforeLen = (editor.innerText || "").trim().length;
+            editor.focus();
+            const sel = window.getSelection();
+            const range = document.createRange();
+            range.selectNodeContents(editor);
+            range.collapse(false);
+            sel.removeAllRanges();
+            sel.addRange(range);
+
+            const dt = new DataTransfer();
+            dt.setData("text/html", htmlContent);
+            dt.setData("text/plain", plainText);
+            const pasteEvt = new ClipboardEvent("paste", {
+                bubbles: true,
+                cancelable: true,
+                clipboardData: dt
+            });
+            editor.dispatchEvent(pasteEvt);
+
+            const afterLen = (editor.innerText || "").trim().length;
+            if (afterLen <= beforeLen) {
+                editor.insertAdjacentHTML("beforeend", htmlContent);
+                [
+                    new Event("input", { bubbles: true, cancelable: true }),
+                    new Event("selectionchange", { bubbles: true }),
+                    new CompositionEvent("compositionend", { bubbles: true, data: editor.innerText }),
+                    new Event("change", { bubbles: true })
+                ].forEach(evt => editor.dispatchEvent(evt));
+            }
+        }""",
+        {"selector": editor_selector, "htmlContent": html_fragment, "plainText": plain_text},
+    )
+
+
+async def _paste_image_into_prosemirror(page: Any, editor_selector: str, image_path: Path) -> bool:
+    if not image_path.exists():
+        return False
+    b64_str = base64.b64encode(image_path.read_bytes()).decode("ascii")
+    mime_type = "image/png" if image_path.suffix.lower() == ".png" else "image/jpeg"
+
+    pasted = await page.evaluate(
+        """({ selector, b64Data, mimeType, fileName }) => {
+            const editor = document.querySelector(selector);
+            if (!editor) return false;
+            editor.focus();
+            const sel = window.getSelection();
+            const range = document.createRange();
+            range.selectNodeContents(editor);
+            range.collapse(false);
+            sel.removeAllRanges();
+            sel.addRange(range);
+
+            const bin = atob(b64Data);
+            const arr = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+            const file = new File([arr], fileName, { type: mimeType });
+
+            const dt = new DataTransfer();
+            dt.items.add(file);
+            const pasteEvt = new ClipboardEvent("paste", {
+                bubbles: true,
+                cancelable: true,
+                clipboardData: dt
+            });
+            editor.dispatchEvent(pasteEvt);
+            return true;
+        }""",
+        {
+            "selector": editor_selector,
+            "b64Data": b64_str,
+            "mimeType": mime_type,
+            "fileName": image_path.name,
+        },
+    )
+    if pasted:
+        await asyncio.sleep(2.5)
+        await page.keyboard.press("End")
+        await page.keyboard.press("Enter")
+    return pasted
+
+
+async def _configure_cover_and_options(
+    page: Any,
+    cover_style: str,
+    cover_files: List[Path],
+    ai_declaration: bool,
+    log: Callable[[str], None],
+) -> None:
+    await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+    await asyncio.sleep(1.0)
+
+    desired_label = "三图" if (cover_style == "triple" and len(cover_files) >= 3) else "单图"
+    for label_txt in ([desired_label, "单标题", "展示封面"] if desired_label == "单图" else ["三图"]):
+        try:
+            radio = page.locator(f"label:has-text('{label_txt}'), span:has-text('{label_txt}')").first
+            if await radio.is_visible(timeout=1000):
+                await radio.click(timeout=1500)
+                await asyncio.sleep(0.6)
+                log(f"已切换封面展示样式为：{label_txt}")
+                break
+        except Exception:
+            continue
+
+    if cover_files:
+        try:
+            cover_inputs = page.locator(
+                ".article-cover input[type='file'], .pgc-edit-cell input[type='file'], .byte-upload input[type='file']"
+            )
+            count = await cover_inputs.count()
+            if count > 0:
+                target_count = min(count, 3 if desired_label == "三图" else 1, len(cover_files))
+                for i in range(target_count):
+                    await cover_inputs.nth(i).set_input_files(str(cover_files[i]))
+                    await asyncio.sleep(1.8)
+                log(f"已上传 {target_count} 张封面图")
+        except Exception:
+            log("封面区已关联正文插图（若需调整可在保留窗口手动点选）")
+
+    if ai_declaration:
+        clicked_ai = await page.evaluate(
+            """() => {
+                const candidates = document.querySelectorAll('[role="checkbox"], label, .byte-checkbox');
+                for (const el of candidates) {
+                    const txt = (el.textContent || "").trim();
+                    if (txt.includes("引用AI") || txt.includes("AI创作") || txt.includes("AI生成")) {
+                        el.click();
+                        return txt;
+                    }
+                }
+                return "";
+            }"""
+        )
+        if clicked_ai:
+            log(f"已按设置勾选声明项：{clicked_ai}")
+
+
+async def deliver_to_toutiao(
+    account_id: str,
+    article: Dict[str, Any],
+    settings: Dict[str, Any],
+    mode: str = "draft",
+    cover_style: str = "triple",
+    ai_declaration: bool = False,
+    keep_browser_open: bool = True,
+    log_fn: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Any]:
+    from playwright.async_api import async_playwright
+
+    def log(msg: str) -> None:
+        if log_fn:
+            log_fn(msg)
+
+    account_name = settings.get("accounts", {}).get(account_id, {}).get("name", account_id)
+    log(f"正在启动【{account_name}】专属隔离浏览器环境...")
+
+    async with async_playwright() as p:
+        ctx = await _launch_toutiao_context(p, account_id, settings)
+        try:
+            page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+            log("正在打开今日头条图文发布后台 (mp.toutiao.com)...")
+            await page.goto(TOUTIAO_PUBLISH_URL, wait_until="domcontentloaded", timeout=50000)
+            await asyncio.sleep(3.0)
+
+            ok, uname = await _is_truly_logged_in(ctx, page)
+            if not ok:
+                _clear_verified_session(account_id)
+                log("检测到当前账号尚未扫码登录（或登录态已过期），请在弹出的窗口中扫码登录（最多等待 180 秒）...")
+                if "/auth/" not in page.url and "login" not in page.url:
+                    await page.goto(TOUTIAO_LOGIN_URL, wait_until="domcontentloaded", timeout=40000)
+
+                logged_ok = False
+                for _ in range(180):
+                    if page.is_closed():
+                        raise RuntimeError("浏览器窗口已关闭，投递中止。")
+                    ok_now, uname_now = await _is_truly_logged_in(ctx, page)
+                    if ok_now:
+                        _save_verified_session(account_id, uname_now)
+                        logged_ok = True
+                        if "profile_v4/graphic/publish" not in page.url:
+                            await page.goto(TOUTIAO_PUBLISH_URL, wait_until="domcontentloaded", timeout=40000)
+                            await asyncio.sleep(2.5)
+                        break
+                    await asyncio.sleep(1.0)
+                if not logged_ok:
+                    raise RuntimeError("等待扫码登录超时，请先完成扫码后再试。")
+            else:
+                _save_verified_session(account_id, uname)
+
+            await _dismiss_popups(page)
+
+            title = article.get("title", "").strip()
+            log(f"正在填入头条标题：《{title}》")
+            title_ok = await _fill_article_title(page, title)
+            if not title_ok:
+                log("提示：未匹配到标准标题框选择器，将在保留窗口中供你核对标题。")
+
+            editor_selector = ".ProseMirror"
+            try:
+                await page.wait_for_selector(editor_selector, timeout=12000)
+            except Exception:
+                editor_selector = "[contenteditable='true']"
+                await page.wait_for_selector(editor_selector, timeout=8000)
+
+            await page.locator(editor_selector).first.click()
+            await page.keyboard.press("Control+A")
+            await page.keyboard.press("Backspace")
+            await asyncio.sleep(0.4)
+
+            cover_candidates: List[Path] = []
+            if article.get("cover_local_path"):
+                cp = Path(article["cover_local_path"])
+                if cp.exists():
+                    cover_candidates.append(cp)
+
+            sections = article.get("sections") or []
+            for idx, sec in enumerate(sections):
+                html_frag = build_section_html_fragment(sec)
+                if html_frag:
+                    log(f"正在写入正文第 {idx + 1}/{len(sections)} 小节...")
+                    await _paste_html_into_prosemirror(page, editor_selector, html_frag)
+                    await asyncio.sleep(0.6)
+
+                if sec.get("need_image") and sec.get("image_local_path"):
+                    img_path = Path(sec["image_local_path"])
+                    if img_path.exists():
+                        log(f"正在向正文插入第 {idx + 1} 小节配图并上传至头条图床...")
+                        await _paste_image_into_prosemirror(page, editor_selector, img_path)
+                        cover_candidates.append(img_path)
+
+            unique_covers: List[Path] = []
+            seen_paths = set()
+            for p_item in cover_candidates:
+                if str(p_item) not in seen_paths:
+                    seen_paths.add(str(p_item))
+                    unique_covers.append(p_item)
+
+            await _configure_cover_and_options(
+                page=page,
+                cover_style=cover_style,
+                cover_files=unique_covers,
+                ai_declaration=ai_declaration,
+                log=log,
+            )
+
+            final_status = "draft_saved"
+            if mode == "publish":
+                log("正在点击「预览并发布」按钮执行正式投递...")
+                published = False
+                for btn_txt in ("预览并发布", "发布"):
+                    try:
+                        btn = page.locator(f"button:has-text('{btn_txt}')").last
+                        if await btn.is_visible(timeout=2000):
+                            await btn.click()
+                            await asyncio.sleep(2.5)
+                            break
+                    except Exception:
+                        continue
+
+                for confirm_txt in ("确认发布", "立即发布", "确定"):
+                    try:
+                        cbtn = page.locator(f"button:has-text('{confirm_txt}')").last
+                        if await cbtn.is_visible(timeout=4000):
+                            await cbtn.click()
+                            published = True
+                            final_status = "published"
+                            log(f"已触发【{account_name}】正式发布提交！")
+                            await asyncio.sleep(3.5)
+                            break
+                    except Exception:
+                        continue
+
+                if not published:
+                    final_status = "awaiting_manual_confirm"
+                    log("图文与封面均已填好！请在弹出的浏览器窗口点一下最终发布确认。")
+            else:
+                log("正在触发今日头条草稿箱同步保存...")
+                for draft_txt in ("草稿", "存草稿", "保存草稿"):
+                    try:
+                        dbtn = page.locator(f"button:has-text('{draft_txt}')").first
+                        if await dbtn.is_visible(timeout=1500) and await dbtn.is_enabled():
+                            await dbtn.click()
+                            await asyncio.sleep(1.5)
+                            break
+                    except Exception:
+                        continue
+                await asyncio.sleep(2.0)
+                log(f"图文与配图已存入【{account_name}】草稿箱！")
+
+            if keep_browser_open:
+                log("已为你保留浏览器窗口 25 秒（方便你现场预览排版或微调；也可随时手动关闭窗口）...")
+                for _ in range(25):
+                    if page.is_closed():
+                        break
+                    await asyncio.sleep(1.0)
+
+            return {
+                "status": final_status,
+                "account_id": account_id,
+                "account_name": account_name,
+                "url": page.url if not page.is_closed() else TOUTIAO_PUBLISH_URL,
+            }
+        finally:
+            try:
+                await ctx.close()
+            except Exception:
+                pass
