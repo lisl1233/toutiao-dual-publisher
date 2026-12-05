@@ -716,3 +716,31 @@ textarea {
     grid-template-columns: 1fr;
   }
 }
+
+.header-right-tools {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.cover-img-wrap.natural-ratio {
+  aspect-ratio: auto;
+  max-height: 220px;
+  background: #f8fafc;
+  border: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.cover-img-wrap.natural-ratio img {
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: 216px;
+  object-fit: contain;
+}
+
+.add-inline-img-row {
+  margin-top: 10px;
+}

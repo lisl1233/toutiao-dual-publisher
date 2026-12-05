@@ -3,6 +3,9 @@ const state = {
   settings: null,
   sessions: { account_1: false, account_2: false },
   sessionDetails: { account_1: {}, account_2: {} },
+  currentUploadToken: "",
+  currentEmbeddedImages: 0,
+  lastUploadedLength: 0,
   currentJobId: null,
   currentArticle: null,
   logCursor: 0,
@@ -28,9 +31,7 @@ async function pollLogs() {
     const data = await res.json();
     (data.logs || []).forEach((line) => appendLocalLog(line));
     state.logCursor = data.next_index ?? state.logCursor;
-  } catch (_) {
-    // Ignore transient network hiccups
-  }
+  } catch (_) {}
 }
 
 async function fetchInitialState() {
@@ -43,9 +44,32 @@ async function fetchInitialState() {
   syncSettingsForm();
 }
 
+function getSelectedAccountObj() {
+  return state.settings?.accounts?.[state.selectedAccount] || {
+    name: "所选头条号",
+    niche: "",
+    persona_prompt: "",
+  };
+}
+
 function getSelectedAccountName() {
-  if (!state.settings) return "所选头条号";
-  return state.settings.accounts[state.selectedAccount]?.name || state.selectedAccount;
+  return getSelectedAccountObj().name || state.selectedAccount;
+}
+
+function updatePrimaryActionButtonLabel() {
+  const curName = getSelectedAccountName();
+  const isDirect = $("processModeSelect").value === "direct";
+  $("apiOnlyOptions").classList.toggle("hidden", isDirect);
+  if (isDirect) {
+    $("btnStartRewrite").textContent = state.currentEmbeddedImages > 0
+      ? `免 API 提取图文（含文档内 ${state.currentEmbeddedImages} 张原图）`
+      : "免 API 提取图文并进入预览";
+  } else {
+    $("btnStartRewrite").textContent = `调 API 按【${curName}】风格改写`;
+  }
+  if ($("btnCopyGeminiPrompt")) {
+    $("btnCopyGeminiPrompt").textContent = `📋 复制【${curName}】Gemini 网页改写指令`;
+  }
 }
 
 function renderAccountsUI() {
@@ -72,9 +96,9 @@ function renderAccountsUI() {
 
   const curName = getSelectedAccountName();
   $("selectedAccountBanner").textContent = `当前投递目标：${curName}`;
-  $("btnStartRewrite").textContent = `按【${curName}】风格改写并配图`;
   $("btnSaveDraft").textContent = `存入【${curName}】草稿箱预览（默认推荐）`;
   $("btnDirectPublish").textContent = `一键正式发布至【${curName}】`;
+  updatePrimaryActionButtonLabel();
 }
 
 function syncSettingsForm() {
@@ -99,7 +123,23 @@ function toggleLlmProviderFields() {
   $("openaiCfgGroup").classList.toggle("hidden", !isOpenAI);
 }
 
-// Account switching & login & editing
+function buildGeminiWebPrompt() {
+  const acc = getSelectedAccountObj();
+  return [
+    `请把上面这份 Deep Research 调查报告改写成一篇适合直接发在「今日头条」的深度原创图文。`,
+    ``,
+    `【目标账号定位】`,
+    `- 赛道领域：${acc.niche}`,
+    `- 文风与人设：${acc.persona_prompt}`,
+    ``,
+    `【排版硬性要求】`,
+    `1. 第一行给出一句 18-28 字的今日头条高点击率主标题（用 # 开头）。`,
+    `2. 开篇前 150 字直接抛反常识结论或核心数据留住读者，不要“摘要/引言/综述”等学术词。`,
+    `3. 正文分 3-4 个小节，每节带 ## 小标题；每段控制在 80-130 字适合手机阅读，关键数字可适度 **加粗**。`,
+    `4. 彻底删掉所有参考链接网址和 [1] 角标；若原报告有核心配图或图表请保留在对应小节位置，方便我导出为 Word (.docx) 直接发布。`
+  ].join("\n");
+}
+
 function bindAccountEvents() {
   ["account_1", "account_2"].forEach((accId) => {
     $("card_" + accId).addEventListener("click", (e) => {
@@ -168,7 +208,6 @@ function bindAccountEvents() {
   });
 }
 
-// Drag & Drop + File Picker
 function bindDocumentInputEvents() {
   const dropZone = $("dropZone");
   const fileInput = $("fileInput");
@@ -200,11 +239,34 @@ function bindDocumentInputEvents() {
   });
 
   rawInput.addEventListener("input", () => {
-    $("docCharCounter").textContent = `当前 ${rawInput.value.trim().length} 字`;
+    const curLen = rawInput.value.trim().length;
+    $("docCharCounter").textContent = `当前 ${curLen} 字`;
+    if (state.currentUploadToken && (curLen === 0 || (!rawInput.value.includes("[文档内嵌图片") && Math.abs(curLen - state.lastUploadedLength) > 150))) {
+      state.currentUploadToken = "";
+      state.currentEmbeddedImages = 0;
+      $("fileParsedInfo").classList.add("hidden");
+      updatePrimaryActionButtonLabel();
+    }
   });
 
   $("chkAutoImages").addEventListener("change", (e) => {
     $("imageCountSelect").disabled = !e.target.checked;
+  });
+
+  $("processModeSelect").addEventListener("change", updatePrimaryActionButtonLabel);
+
+  $("btnCopyGeminiPrompt").addEventListener("click", async () => {
+    const promptTxt = buildGeminiWebPrompt();
+    try {
+      await navigator.clipboard.writeText(promptTxt);
+      const orig = $("btnCopyGeminiPrompt").textContent;
+      $("btnCopyGeminiPrompt").textContent = "✅ 已复制！去 Gemini 网页粘贴即可";
+      setTimeout(() => {
+        $("btnCopyGeminiPrompt").textContent = orig;
+      }, 2600);
+    } catch (_) {
+      prompt("请复制以下指令发给 Gemini 网页版：", promptTxt);
+    }
   });
 }
 
@@ -219,21 +281,29 @@ async function handleFileUpload(file) {
     const res = await fetch("/api/parse-file", { method: "POST", body: fd });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "文件解析失败");
+    state.currentUploadToken = data.upload_token || "";
+    state.currentEmbeddedImages = data.stats?.embedded_images || 0;
+
     $("rawTextInput").value = data.text;
+    state.lastUploadedLength = data.text.trim().length;
     $("docCharCounter").textContent = `当前 ${data.stats.char_count} 字`;
-    pill.textContent = `已加载：${data.stats.filename}（${data.stats.char_count} 字）`;
+
+    const imgBadge = state.currentEmbeddedImages > 0
+      ? `，内含 ${state.currentEmbeddedImages} 张原图可直接发布`
+      : "";
+    pill.textContent = `已加载：${data.stats.filename}（${data.stats.char_count} 字${imgBadge}）`;
+    updatePrimaryActionButtonLabel();
   } catch (err) {
     pill.textContent = `解析失败：${err.message}`;
     alert(err.message);
   }
 }
 
-// Rewrite & Preview Rendering
 function updateTitleCounter() {
   const len = $("articleTitleInput").value.trim().length;
   const badge = $("titleLenBadge");
   badge.textContent = `${len} / 30`;
-  badge.style.color = len > 30 || len < 5 ? "#e11d48" : "#16a34a";
+  badge.style.color = len > 30 || len < 2 ? "#e11d48" : "#16a34a";
 }
 
 function collectEditedArticleFromDOM() {
@@ -264,9 +334,11 @@ function renderArticlePreview(article) {
   updateTitleCounter();
 
   const curName = getSelectedAccountName();
-  $("rewriteStatsMeta").textContent = `适配账号：${curName} · 正文约 ${article.word_count || 0} 字`;
+  const docImgTip = article.extracted_doc_images > 0
+    ? ` · 已挂载文档原图 ${article.extracted_doc_images} 张`
+    : "";
+  $("rewriteStatsMeta").textContent = `目标账号：${curName} · 正文约 ${article.word_count || 0} 字${docImgTip}`;
 
-  // Backup titles
   const btBar = $("backupTitlesBar");
   btBar.innerHTML = "";
   (article.backup_titles || []).forEach((bt) => {
@@ -280,7 +352,6 @@ function renderArticlePreview(article) {
     btBar.appendChild(chip);
   });
 
-  // Cover card
   const hasCover = Boolean(article.cover_image_url);
   $("coverCard").classList.toggle("hidden", !hasCover);
   if (hasCover) {
@@ -288,7 +359,6 @@ function renderArticlePreview(article) {
     $("coverPromptInput").value = article.cover_prompt_en || "";
   }
 
-  // Sections
   const container = $("sectionsContainer");
   container.innerHTML = "";
   (article.sections || []).forEach((sec, idx) => {
@@ -300,14 +370,14 @@ function renderArticlePreview(article) {
     if (sec.need_image && sec.image_url) {
       imgHtml = `
         <div class="section-img-box">
-          <div class="cover-img-wrap">
+          <div class="cover-img-wrap natural-ratio">
             <img src="${sec.image_url}" id="secImg_${idx}" alt="正文配图" />
           </div>
           <div class="cover-controls">
-            <strong>第 ${idx + 1} 节正文插图</strong>
+            <strong>第 ${idx + 1} 节配图（${sec.image_caption_zh || "正文插图"}）</strong>
             <textarea class="section-prompt-input" rows="2">${sec.image_prompt_en || ""}</textarea>
             <div class="img-btn-row">
-              <button type="button" class="btn btn-sm btn-secondary" data-redraw-sec="${idx}">AI 重绘插图</button>
+              <button type="button" class="btn btn-sm btn-secondary" data-redraw-sec="${idx}">免 Key AI 重绘</button>
               <label class="btn btn-sm btn-outline file-btn-label">
                 换本地图
                 <input type="file" accept="image/*" data-upload-sec="${idx}" hidden />
@@ -316,12 +386,21 @@ function renderArticlePreview(article) {
           </div>
         </div>
       `;
+    } else {
+      imgHtml = `
+        <div class="add-inline-img-row">
+          <label class="btn btn-sm btn-outline file-btn-label">
+            + 为本小节添加本地插图
+            <input type="file" accept="image/*" data-upload-sec="${idx}" hidden />
+          </label>
+        </div>
+      `;
     }
 
     div.innerHTML = `
       <div class="section-item-header">
         <span class="section-num">第 ${idx + 1} 节</span>
-        <input type="text" class="section-heading-input" value="${(sec.heading || "").replace(/"/g, "&quot;")}" placeholder="小标题（导语段可留空）" />
+        <input type="text" class="section-heading-input" value="${(sec.heading || "").replace(/"/g, "&quot;")}" placeholder="小标题（首段导语可留空）" />
       </div>
       <textarea class="section-body-textarea" rows="5">${joinedParas}</textarea>
       ${imgHtml}
@@ -329,7 +408,6 @@ function renderArticlePreview(article) {
     container.appendChild(div);
   });
 
-  // Bind section image redraw & upload
   container.querySelectorAll("[data-redraw-sec]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const idx = parseInt(btn.getAttribute("data-redraw-sec"), 10);
@@ -360,7 +438,7 @@ function renderArticlePreview(article) {
         alert("重绘插图失败：" + err.message);
       } finally {
         btn.disabled = false;
-        btn.textContent = "AI 重绘插图";
+        btn.textContent = "免 Key AI 重绘";
       }
     });
   });
@@ -378,11 +456,13 @@ function renderArticlePreview(article) {
         const res = await fetch("/api/images/upload", { method: "POST", body: fd });
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || "上传失败");
-        $("secImg_" + idx).src = data.image_url;
+        state.currentArticle = collectEditedArticleFromDOM();
+        state.currentArticle.sections[idx].need_image = true;
         state.currentArticle.sections[idx].image_local_path = data.local_path;
         state.currentArticle.sections[idx].image_url = data.image_url;
+        renderArticlePreview(state.currentArticle);
       } catch (err) {
-        alert("替换本地配图失败：" + err.message);
+        alert("上传配图失败：" + err.message);
       }
     });
   });
@@ -395,15 +475,14 @@ function bindRewriteAndDeliverEvents() {
 
   $("btnStartRewrite").addEventListener("click", async () => {
     const rawText = $("rawTextInput").value.trim();
-    if (rawText.length < 50) {
-      alert("请先拖入调研文档或粘贴至少 50 字以上的报告正文！");
+    if (rawText.length < 20 && !state.currentUploadToken) {
+      alert("请先拖入 Gemini 导出的文档（如 .docx）或粘贴正文内容！");
       return;
     }
 
     const btn = $("btnStartRewrite");
     btn.disabled = true;
-    const origLabel = btn.textContent;
-    btn.textContent = "正在改写排版并生成配图，请稍候...";
+    btn.textContent = "正在提取图文结构与图片，请稍候...";
 
     try {
       const res = await fetch("/api/rewrite", {
@@ -412,14 +491,17 @@ function bindRewriteAndDeliverEvents() {
         body: JSON.stringify({
           account_id: state.selectedAccount,
           raw_text: rawText,
+          process_mode: $("processModeSelect").value,
+          upload_token: state.currentUploadToken,
+          use_doc_images: $("chkUseDocImages").checked,
+          auto_fill_missing_images: $("chkAutoImages").checked,
           word_range: $("wordRangeSelect").value,
-          auto_images: $("chkAutoImages").checked,
           image_count: parseInt($("imageCountSelect").value, 10),
           extra_note: $("extraNoteInput").value.trim(),
         }),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || "改写请求失败");
+      if (!res.ok) throw new Error(data.detail || "处理失败");
       state.currentJobId = data.job_id;
       state.currentArticle = data.article;
       renderArticlePreview(data.article);
@@ -431,7 +513,6 @@ function bindRewriteAndDeliverEvents() {
     }
   });
 
-  // Cover redraw & upload
   $("btnRedrawCover").addEventListener("click", async () => {
     if (!state.currentJobId) return;
     const btn = $("btnRedrawCover");
@@ -452,6 +533,7 @@ function bindRewriteAndDeliverEvents() {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "封面重绘失败");
+      $("coverCard").classList.remove("hidden");
       $("coverPreviewImg").src = data.image_url;
       state.currentArticle.cover_local_path = data.local_path;
       state.currentArticle.cover_image_url = data.image_url;
@@ -459,7 +541,7 @@ function bindRewriteAndDeliverEvents() {
       alert(err.message);
     } finally {
       btn.disabled = false;
-      btn.textContent = "AI 重绘封面";
+      btn.textContent = "免 Key AI 重绘封面";
     }
   });
 
@@ -475,6 +557,7 @@ function bindRewriteAndDeliverEvents() {
       const res = await fetch("/api/images/upload", { method: "POST", body: fd });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "上传失败");
+      $("coverCard").classList.remove("hidden");
       $("coverPreviewImg").src = data.image_url;
       state.currentArticle.cover_local_path = data.local_path;
       state.currentArticle.cover_image_url = data.image_url;
@@ -483,7 +566,6 @@ function bindRewriteAndDeliverEvents() {
     }
   });
 
-  // Deliver: Save Draft vs Direct Publish
   async function triggerDeliver(mode) {
     const edited = collectEditedArticleFromDOM();
     if (!edited || !state.currentJobId) return;
@@ -535,7 +617,6 @@ function bindRewriteAndDeliverEvents() {
   $("btnDirectPublish").addEventListener("click", () => triggerDeliver("publish"));
 }
 
-// Modals & Settings
 function bindModalEvents() {
   $("btnOpenSettings").addEventListener("click", () => {
     syncSettingsForm();
@@ -585,7 +666,7 @@ function bindModalEvents() {
         if (data.already_latest) {
           alert("当前已经是 GitHub 上的最新代码版本！");
         } else {
-          alert("已成功从 GitHub 同步最新代码！\n\n" + data.output + "\n\n提示：若涉及后端 Python 文件更新，重启一次黑色后台窗口即可生效。");
+          alert("已成功从 GitHub 同步最新代码！\n\n" + data.output + "\n\n提示：若涉及后端 Python 文件更新，请重启一次黑色后台窗口使其生效。");
           window.location.reload();
         }
       } catch (err) {
