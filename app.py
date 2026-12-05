@@ -342,9 +342,11 @@ def _resolve_account_watermark(account_id: str, account: Dict[str, Any]) -> str:
     return acc_name or account_id
 
 
-def _load_cached_upload(upload_token: str) -> Tuple[Optional[str], Optional[str], Optional[bytes], Optional[Path]]:
+def _load_cached_upload(
+    upload_token: str,
+) -> Tuple[Optional[str], Optional[str], Optional[bytes], Optional[Path], Optional[Path]]:
     if not upload_token:
-        return None, None, None, None
+        return None, None, None, None, None
     safe_id = Path(upload_token).name
     bdir = UPLOADS_CACHE_DIR / safe_id
     meta_file = bdir / "_meta.json"
@@ -352,10 +354,84 @@ def _load_cached_upload(upload_token: str) -> Tuple[Optional[str], Optional[str]
         meta = json.loads(meta_file.read_text(encoding="utf-8"))
         fname = meta.get("filename", "")
         ftype = meta.get("type", "")
+        src_dir_str = meta.get("source_dir", "")
+        src_dir = Path(src_dir_str) if src_dir_str and Path(src_dir_str).exists() else None
         fpath = bdir / fname
         if fpath.exists():
-            return ftype, fname, fpath.read_bytes(), (bdir / "companions")
-    return None, None, None, None
+            return ftype, fname, fpath.read_bytes(), (bdir / "companions"), src_dir
+    return None, None, None, None, None
+
+
+def _open_native_file_dialog_sync() -> str:
+    import tkinter as tk
+    from tkinter import filedialog
+
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    try:
+        chosen = filedialog.askopenfilename(
+            title="选择 Gemini 另存为的 HTML/MHTML 网页或 Word/MD 文档",
+            filetypes=[
+                ("支持的所有文档", "*.html *.htm *.mhtml *.mht *.docx *.md *.markdown *.txt"),
+                ("网页文件 (HTML / MHTML)", "*.html *.htm *.mhtml *.mht"),
+                ("Word 与文本", "*.docx *.md *.txt"),
+            ],
+        )
+        return chosen or ""
+    finally:
+        root.destroy()
+
+
+@app.post("/api/pick-local-file")
+async def api_pick_local_file() -> Dict[str, Any]:
+    """调用 Windows 原生文件选择框获取真实磁盘路径，100% 自动定位同目录下的 `Gemini - ..._files` 原图文件夹。"""
+    try:
+        chosen_str = await asyncio.to_thread(_open_native_file_dialog_sync)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"无法唤起本地文件选择框: {exc}")
+
+    if not chosen_str:
+        return {"cancelled": True}
+
+    chosen_path = Path(chosen_str)
+    if not chosen_path.exists() or not chosen_path.is_file():
+        raise HTTPException(status_code=400, detail="所选文件不存在")
+
+    raw_bytes = chosen_path.read_bytes()
+    orig_name = chosen_path.name
+    suffix = chosen_path.suffix.lower()
+    source_dir = chosen_path.parent
+
+    bundle_id = f"{int(time.time())}_{uuid.uuid4().hex[:8]}"
+    bundle_dir = UPLOADS_CACHE_DIR / bundle_id
+
+    if suffix in HTML_EXTENSIONS:
+        bundle_dir.mkdir(parents=True, exist_ok=True)
+        (bundle_dir / orig_name).write_bytes(raw_bytes)
+        meta = {"filename": orig_name, "type": "html", "source_dir": str(source_dir)}
+        (bundle_dir / "_meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+
+        text, stats = preview_html_document(orig_name, raw_bytes, companion_dir=None, source_dir=source_dir)
+        img_note = f"，成功定位同目录 {stats['embedded_images']} 张网页原图" if stats.get("embedded_images") else ""
+        if stats.get("table_count"):
+            img_note += f"、{stats['table_count']} 张数据表格"
+        push_log(f"已从本机路径加载《{orig_name}》（提取核心正文 {stats['char_count']} 字{img_note}）")
+        return {"cancelled": False, "text": text, "stats": stats, "upload_token": bundle_id}
+
+    elif suffix == ".docx":
+        bundle_dir.mkdir(parents=True, exist_ok=True)
+        (bundle_dir / orig_name).write_bytes(raw_bytes)
+        meta = {"filename": orig_name, "type": "docx", "source_dir": str(source_dir)}
+        (bundle_dir / "_meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        text, stats = parse_uploaded_document(orig_name, raw_bytes)
+        push_log(f"已加载《{orig_name}》（共 {stats['char_count']} 字，内含 {stats.get('embedded_images', 0)} 张原图）")
+        return {"cancelled": False, "text": text, "stats": stats, "upload_token": bundle_id}
+
+    else:
+        text, stats = parse_uploaded_document(orig_name, raw_bytes)
+        push_log(f"已加载《{orig_name}》（共 {stats['char_count']} 字）")
+        return {"cancelled": False, "text": text, "stats": stats, "upload_token": ""}
 
 
 @app.post("/api/rewrite")
@@ -371,7 +447,7 @@ async def api_rewrite(req: RewriteRequest) -> Dict[str, Any]:
     images_dir = job_dir / "images"
     job_dir.mkdir(parents=True, exist_ok=True)
 
-    cached_type, cached_name, cached_bytes, companion_dir = _load_cached_upload(req.upload_token)
+    cached_type, cached_name, cached_bytes, companion_dir, source_dir = _load_cached_upload(req.upload_token)
     wm_text = _resolve_account_watermark(req.account_id, account)
 
     try:
@@ -386,6 +462,7 @@ async def api_rewrite(req: RewriteRequest) -> Dict[str, Any]:
                     images_dir=images_dir,
                     settings=settings,
                     companion_dir=companion_dir,
+                    source_dir=source_dir,
                     render_tables_as_images=req.render_tables_as_images,
                     watermark_text=wm_text,
                 )
@@ -412,7 +489,7 @@ async def api_rewrite(req: RewriteRequest) -> Dict[str, Any]:
                     raw_bytes=cached_bytes,
                     job_id=job_id,
                     images_dir=images_dir,
-                    fallback_title=Path(cached_name or "report").stem,
+                    fallback_title="",
                     render_tables_as_images=req.render_tables_as_images,
                     watermark_text=wm_text,
                 )
@@ -480,6 +557,7 @@ async def api_rewrite(req: RewriteRequest) -> Dict[str, Any]:
                         images_dir,
                         settings,
                         companion_dir,
+                        source_dir=source_dir,
                         render_tables_as_images=req.render_tables_as_images,
                     watermark_text=wm_text,
                     )

@@ -384,14 +384,48 @@ async function collectDroppedFiles(dataTransfer) {
   return collected;
 }
 
+async function pickLocalFileViaNativeDialog(fallbackInput) {
+  const pill = $("fileParsedInfo");
+  try {
+    const res = await fetch("/api/pick-local-file", { method: "POST" });
+    if (!res.ok) {
+      fallbackInput.click();
+      return;
+    }
+    const data = await res.json();
+    if (data.cancelled) return;
+
+    pill.classList.remove("hidden");
+    state.currentUploadToken = data.upload_token || "";
+    state.currentEmbeddedImages = data.stats?.embedded_images || 0;
+    state.currentTableCount = data.stats?.table_count || 0;
+
+    $("rawTextInput").value = data.text;
+    state.lastUploadedLength = data.text.trim().length;
+    $("docCharCounter").textContent = `当前 ${data.stats.char_count} 字`;
+
+    const parts = [];
+    if (state.currentEmbeddedImages > 0) parts.push(`${state.currentEmbeddedImages} 张原图`);
+    if (state.currentTableCount > 0) parts.push(`${state.currentTableCount} 张数据表`);
+    const imgBadge = parts.length > 0 ? `，已关联 ${parts.join(" + ")}` : "";
+    pill.textContent = `已加载：${data.stats.filename}（${data.stats.char_count} 字${imgBadge}）`;
+    updatePrimaryActionButtonLabel();
+  } catch (_) {
+    fallbackInput.click();
+  }
+}
+
 function bindDocumentInputEvents() {
   const dropZone = $("dropZone");
   const fileInput = $("fileInput");
   const rawInput = $("rawTextInput");
 
-  $("btnPickFile").addEventListener("click", () => fileInput.click());
-  dropZone.addEventListener("click", (e) => {
-    if (e.target.id !== "btnPickFile") fileInput.click();
+  $("btnPickFile").addEventListener("click", (e) => {
+    e.stopPropagation();
+    pickLocalFileViaNativeDialog(fileInput);
+  });
+  dropZone.addEventListener("click", () => {
+    pickLocalFileViaNativeDialog(fileInput);
   });
 
   dropZone.addEventListener("dragover", (e) => {
