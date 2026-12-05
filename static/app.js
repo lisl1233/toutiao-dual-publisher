@@ -136,7 +136,7 @@ function buildGeminiWebPrompt() {
     `1. 第一行给出一句 18-28 字的今日头条高点击率主标题（用 # 开头）。`,
     `2. 开篇前 150 字直接抛反常识结论或核心数据留住读者，不要“摘要/引言/综述”等学术词。`,
     `3. 正文分 3-4 个小节，每节带 ## 小标题；每段控制在 80-130 字适合手机阅读，关键数字可适度 **加粗**。`,
-    `4. 彻底删掉所有参考链接网址和 [1] 角标；若原报告有核心配图或图表请保留在对应小节位置，方便我导出为 Word (.docx) 直接发布。`
+    `4. 彻底删掉所有参考链接网址和 [1] 角标；若原报告有核心配图或图表请保留在对应小节位置，方便我另存为 HTML 网页或导出文档直接发布。`
   ].join("\n");
 }
 
@@ -208,6 +208,58 @@ function bindAccountEvents() {
   });
 }
 
+async function collectDroppedFiles(dataTransfer) {
+  const collected = [];
+  async function traverseEntry(entry, prefix = "") {
+    if (!entry) return;
+    if (entry.isFile) {
+      await new Promise((resolve) => {
+        entry.file((file) => {
+          const relName = prefix ? `${prefix}/${file.name}` : file.name;
+          collected.push({ file, relName });
+          resolve();
+        }, () => resolve());
+      });
+    } else if (entry.isDirectory) {
+      const reader = entry.createReader();
+      const entries = await new Promise((resolve) => {
+        const all = [];
+        function readBatch() {
+          reader.readEntries((batch) => {
+            if (!batch.length) resolve(all);
+            else {
+              all.push(...batch);
+              readBatch();
+            }
+          }, () => resolve(all));
+        }
+        readBatch();
+      });
+      const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
+      for (const child of entries) {
+        await traverseEntry(child, nextPrefix);
+      }
+    }
+  }
+
+  if (dataTransfer.items && dataTransfer.items.length > 0 && dataTransfer.items[0].webkitGetAsEntry) {
+    const entries = [];
+    for (let i = 0; i < dataTransfer.items.length; i++) {
+      const ent = dataTransfer.items[i].webkitGetAsEntry();
+      if (ent) entries.push(ent);
+    }
+    for (const ent of entries) {
+      await traverseEntry(ent, "");
+    }
+  }
+  if (collected.length === 0 && dataTransfer.files) {
+    for (const f of dataTransfer.files) {
+      collected.push({ file: f, relName: f.name });
+    }
+  }
+  return collected;
+}
+
 function bindDocumentInputEvents() {
   const dropZone = $("dropZone");
   const fileInput = $("fileInput");
@@ -226,14 +278,16 @@ function bindDocumentInputEvents() {
   dropZone.addEventListener("drop", async (e) => {
     e.preventDefault();
     dropZone.classList.remove("dragover");
-    if (e.dataTransfer.files && e.dataTransfer.files[0]) {
-      await handleFileUpload(e.dataTransfer.files[0]);
+    const items = await collectDroppedFiles(e.dataTransfer);
+    if (items.length > 0) {
+      await handleFileUploadList(items);
     }
   });
 
   fileInput.addEventListener("change", async () => {
-    if (fileInput.files && fileInput.files[0]) {
-      await handleFileUpload(fileInput.files[0]);
+    if (fileInput.files && fileInput.files.length > 0) {
+      const items = Array.from(fileInput.files).map((f) => ({ file: f, relName: f.name }));
+      await handleFileUploadList(items);
       fileInput.value = "";
     }
   });
@@ -241,7 +295,7 @@ function bindDocumentInputEvents() {
   rawInput.addEventListener("input", () => {
     const curLen = rawInput.value.trim().length;
     $("docCharCounter").textContent = `当前 ${curLen} 字`;
-    if (state.currentUploadToken && (curLen === 0 || (!rawInput.value.includes("[文档内嵌图片") && Math.abs(curLen - state.lastUploadedLength) > 150))) {
+    if (state.currentUploadToken && (curLen === 0 || ((!rawInput.value.includes("内嵌图片") && !rawInput.value.includes("远程配图")) && Math.abs(curLen - state.lastUploadedLength) > 150))) {
       state.currentUploadToken = "";
       state.currentEmbeddedImages = 0;
       $("fileParsedInfo").classList.add("hidden");
@@ -270,13 +324,16 @@ function bindDocumentInputEvents() {
   });
 }
 
-async function handleFileUpload(file) {
+async function handleFileUploadList(fileItems) {
   const pill = $("fileParsedInfo");
   pill.classList.remove("hidden");
-  pill.textContent = `正在解析 ${file.name}...`;
+  const mainLabel = fileItems[0].relName;
+  pill.textContent = `正在解析 ${mainLabel}${fileItems.length > 1 ? ` 等 ${fileItems.length} 个文件` : ""}...`;
 
   const fd = new FormData();
-  fd.append("file", file);
+  fileItems.forEach((item) => {
+    fd.append("files", item.file, item.relName);
+  });
   try {
     const res = await fetch("/api/parse-file", { method: "POST", body: fd });
     const data = await res.json();

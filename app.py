@@ -27,6 +27,7 @@ from core.doc_parser import (
     parse_text_direct_to_article,
     parse_uploaded_document,
 )
+from core.html_parser import parse_html_direct_to_article, preview_html_document
 from core.image_provider import (
     _normalize_to_16x9_jpeg,
     generate_single_image,
@@ -43,7 +44,9 @@ BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 UPLOADS_CACHE_DIR = DATA_DIR / "uploads_cache"
 
-app = FastAPI(title="今日头条双号 Deep Research 投递工作台", version="1.2.0")
+HTML_EXTENSIONS = {".html", ".htm", ".mhtml", ".mht"}
+
+app = FastAPI(title="今日头条双号 Deep Research 投递工作台", version="1.3.0")
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 LIVE_LOGS: List[str] = []
@@ -61,10 +64,10 @@ def push_log(msg: str) -> None:
 class RewriteRequest(BaseModel):
     account_id: str
     raw_text: str
-    process_mode: str = "direct"  # "direct" (免API直解) or "api_rewrite" (调API改写)
-    upload_token: str = ""        # 若刚上传过 .docx，用于提取文档内嵌图片
-    use_doc_images: bool = True   # 优先提取并使用文档自带图片
-    auto_fill_missing_images: bool = True  # 当文档无图时自动免Key生成封面与插图
+    process_mode: str = "direct"
+    upload_token: str = ""
+    use_doc_images: bool = True
+    auto_fill_missing_images: bool = True
     word_range: str = "1600-2400"
     image_count: int = 3
     extra_note: str = ""
@@ -72,7 +75,7 @@ class RewriteRequest(BaseModel):
 
 class RedrawImageRequest(BaseModel):
     job_id: str
-    slot_type: str  # "cover" or "section"
+    slot_type: str
     section_index: int = 0
     prompt_en: str
     caption_zh: str = ""
@@ -82,7 +85,7 @@ class RedrawImageRequest(BaseModel):
 class DeliverRequest(BaseModel):
     job_id: str
     account_id: str
-    mode: str = "draft"  # "draft" or "publish"
+    mode: str = "draft"
     cover_style: str = "triple"
     ai_declaration: bool = False
     keep_browser_open: bool = True
@@ -127,22 +130,88 @@ async def get_logs(since: int = 0) -> Dict[str, Any]:
 
 
 @app.post("/api/parse-file")
-async def api_parse_file(file: UploadFile = File(...)) -> Dict[str, Any]:
-    raw_bytes = await file.read()
-    if not raw_bytes:
-        raise HTTPException(status_code=400, detail="上传的文件为空")
-    fname = file.filename or "document.txt"
-    try:
-        text, stats = parse_uploaded_document(fname, raw_bytes)
-        upload_token = ""
-        if Path(fname).suffix.lower() == ".docx":
-            UPLOADS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-            upload_token = f"{int(time.time())}_{uuid.uuid4().hex[:8]}.docx"
-            (UPLOADS_CACHE_DIR / upload_token).write_bytes(raw_bytes)
+async def api_parse_file(
+    file: Optional[UploadFile] = File(None),
+    files: Optional[List[UploadFile]] = File(None),
+) -> Dict[str, Any]:
+    """支持单文件上传 (.html / .mhtml / .docx / .md / .txt)，也支持将 xxx.html 与 xxx_files 文件夹一并拖入上传。"""
+    upload_list: List[UploadFile] = []
+    if files:
+        upload_list.extend(files)
+    if file:
+        upload_list.append(file)
+    if not upload_list:
+        raise HTTPException(status_code=400, detail="未收到上传文件")
 
-        img_note = f"，检测到文档内嵌 {stats['embedded_images']} 张图片" if stats.get("embedded_images") else ""
-        push_log(f"成功加载《{stats['filename']}》（{stats['doc_type']}，共 {stats['char_count']} 字{img_note}）")
-        return {"text": text, "stats": stats, "upload_token": upload_token}
+    # Identify primary document among uploaded files
+    primary_item: Optional[UploadFile] = None
+    companion_items: List[UploadFile] = []
+    doc_exts = {".html", ".htm", ".mhtml", ".mht", ".docx", ".md", ".markdown", ".txt"}
+
+    for item in upload_list:
+        ext = Path(item.filename or "").suffix.lower()
+        if primary_item is None and ext in doc_exts:
+            primary_item = item
+        else:
+            companion_items.append(item)
+
+    if primary_item is None:
+        primary_item = upload_list[0]
+
+    raw_bytes = await primary_item.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="主文档文件为空")
+
+    orig_name = Path(primary_item.filename or "document.txt").name
+    suffix = Path(orig_name).suffix.lower()
+
+    bundle_id = f"{int(time.time())}_{uuid.uuid4().hex[:8]}"
+    bundle_dir = UPLOADS_CACHE_DIR / bundle_id
+
+    try:
+        if suffix in HTML_EXTENSIONS:
+            bundle_dir.mkdir(parents=True, exist_ok=True)
+            (bundle_dir / orig_name).write_bytes(raw_bytes)
+            companion_dir = bundle_dir / "companions"
+            for comp in companion_items:
+                c_bytes = await comp.read()
+                if not c_bytes:
+                    continue
+                rel_name = (comp.filename or "img.jpg").lstrip("/\\")
+                safe_parts = [p for p in Path(rel_name).parts if p not in ("..", ".", "")]
+                dest = companion_dir.joinpath(*safe_parts) if safe_parts else (companion_dir / "img.jpg")
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(c_bytes)
+
+            meta = {"filename": orig_name, "type": "html"}
+            (bundle_dir / "_meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+
+            text, stats = preview_html_document(orig_name, raw_bytes, companion_dir=companion_dir)
+            img_note = f"，检测到网页内含 {stats['embedded_images']} 张正文配图" if stats.get("embedded_images") else ""
+            if stats.get("missing_companion_images") and not stats.get("embedded_images"):
+                img_note += (
+                    f"（另有 {stats['missing_companion_images']} 张本地相对路径图未找到伴生文件夹，"
+                    "可把同名 _files 文件夹一并拖入，或另存为 .mhtml 单文件网页）"
+                )
+            push_log(f"成功解析网页《{orig_name}》（{stats['doc_type']}，提取正文 {stats['char_count']} 字{img_note}）")
+            return {"text": text, "stats": stats, "upload_token": bundle_id}
+
+        elif suffix == ".docx":
+            bundle_dir.mkdir(parents=True, exist_ok=True)
+            (bundle_dir / orig_name).write_bytes(raw_bytes)
+            meta = {"filename": orig_name, "type": "docx"}
+            (bundle_dir / "_meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+
+            text, stats = parse_uploaded_document(orig_name, raw_bytes)
+            img_note = f"，检测到文档内嵌 {stats['embedded_images']} 张图片" if stats.get("embedded_images") else ""
+            push_log(f"成功加载《{orig_name}》（{stats['doc_type']}，共 {stats['char_count']} 字{img_note}）")
+            return {"text": text, "stats": stats, "upload_token": bundle_id}
+
+        else:
+            text, stats = parse_uploaded_document(orig_name, raw_bytes)
+            push_log(f"成功加载《{orig_name}》（{stats['doc_type']}，共 {stats['char_count']} 字）")
+            return {"text": text, "stats": stats, "upload_token": ""}
+
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -159,58 +228,64 @@ async def api_account_login(account_id: str) -> Dict[str, Any]:
         raise HTTPException(status_code=500, detail=str(exc))
 
 
-def _attach_docx_images_onto_rewritten_article(
-    docx_bytes: bytes,
-    job_id: str,
-    images_dir: Path,
-    article: Dict[str, Any],
+def _merge_extracted_images_onto_article(
+    source_article: Dict[str, Any],
+    target_article: Dict[str, Any],
 ) -> int:
-    """当使用 API 改写但用户又想复用原 .docx 文档里的图片时，提取原图依次挂载到改写后的封面与小节上。"""
-    direct_parsed = parse_docx_direct_to_article(docx_bytes, job_id, images_dir, fallback_title=article.get("title", ""))
-    doc_img_sections = [s for s in direct_parsed["sections"] if s.get("need_image") and s.get("image_local_path")]
-    if not doc_img_sections:
+    img_sections = [s for s in source_article.get("sections", []) if s.get("need_image") and s.get("image_local_path")]
+    if not img_sections:
         return 0
 
-    if direct_parsed.get("cover_local_path"):
-        article["cover_local_path"] = direct_parsed["cover_local_path"]
-        article["cover_image_url"] = direct_parsed["cover_image_url"]
+    if source_article.get("cover_local_path"):
+        target_article["cover_local_path"] = source_article["cover_local_path"]
+        target_article["cover_image_url"] = source_article["cover_image_url"]
 
-    sections = article.get("sections") or []
+    sections = target_article.get("sections") or []
     for s in sections:
         s["need_image"] = False
         s["image_url"] = ""
         s["image_local_path"] = ""
 
-    for idx, img_sec in enumerate(doc_img_sections):
-        target_idx = min(idx, len(sections) - 1) if sections else -1
-        if target_idx >= 0 and not sections[target_idx]["need_image"]:
-            sections[target_idx]["need_image"] = True
-            sections[target_idx]["image_local_path"] = img_sec["image_local_path"]
-            sections[target_idx]["image_url"] = img_sec["image_url"]
-        elif sections:
-            # Find next section without an image, or append continuation section
-            placed = False
-            for s in sections:
-                if not s["need_image"]:
-                    s["need_image"] = True
-                    s["image_local_path"] = img_sec["image_local_path"]
-                    s["image_url"] = img_sec["image_url"]
-                    placed = True
-                    break
-            if not placed:
-                sections.append(
-                    {
-                        "index": len(sections),
-                        "heading": "",
-                        "paragraphs": [],
-                        "need_image": True,
-                        "image_prompt_en": img_sec["image_prompt_en"],
-                        "image_caption_zh": f"文档原图 {idx + 1}",
-                        "image_local_path": img_sec["image_local_path"],
-                        "image_url": img_sec["image_url"],
-                    }
-                )
-    return len(doc_img_sections)
+    for idx, img_sec in enumerate(img_sections):
+        placed = False
+        for s in sections:
+            if not s["need_image"]:
+                s["need_image"] = True
+                s["image_local_path"] = img_sec["image_local_path"]
+                s["image_url"] = img_sec["image_url"]
+                placed = True
+                break
+        if not placed:
+            sections.append(
+                {
+                    "index": len(sections),
+                    "heading": "",
+                    "paragraphs": [],
+                    "need_image": True,
+                    "image_prompt_en": img_sec["image_prompt_en"],
+                    "image_caption_zh": f"原文档配图 {idx + 1}",
+                    "image_local_path": img_sec["image_local_path"],
+                    "image_url": img_sec["image_url"],
+                }
+            )
+    target_article["extracted_doc_images"] = len(img_sections)
+    return len(img_sections)
+
+
+def _load_cached_upload(upload_token: str) -> Tuple[Optional[str], Optional[str], Optional[bytes], Optional[Path]]:
+    if not upload_token:
+        return None, None, None, None
+    safe_id = Path(upload_token).name
+    bdir = UPLOADS_CACHE_DIR / safe_id
+    meta_file = bdir / "_meta.json"
+    if meta_file.exists():
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        fname = meta.get("filename", "")
+        ftype = meta.get("type", "")
+        fpath = bdir / fname
+        if fpath.exists():
+            return ftype, fname, fpath.read_bytes(), (bdir / "companions")
+    return None, None, None, None
 
 
 @app.post("/api/rewrite")
@@ -226,30 +301,50 @@ async def api_rewrite(req: RewriteRequest) -> Dict[str, Any]:
     images_dir = job_dir / "images"
     job_dir.mkdir(parents=True, exist_ok=True)
 
-    cached_docx: Optional[Path] = None
-    if req.upload_token:
-        candidate = UPLOADS_CACHE_DIR / Path(req.upload_token).name
-        if candidate.exists() and candidate.suffix.lower() == ".docx":
-            cached_docx = candidate
+    cached_type, cached_name, cached_bytes, companion_dir = _load_cached_upload(req.upload_token)
 
     try:
         # 分支 A：免 API 本地直解模式（默认）
         if req.process_mode == "direct":
-            if cached_docx is not None and req.use_doc_images:
-                push_log(f"正在免 API 解析 Word 文档结构并提取原文档内嵌图片...")
-                article = parse_docx_direct_to_article(
-                    raw_bytes=cached_docx.read_bytes(),
+            if cached_type == "html" and cached_bytes is not None:
+                push_log(f"正在免 API 解析网页《{cached_name}》正文结构并提取网页内图片...")
+                article = await parse_html_direct_to_article(
+                    filename=cached_name or "report.html",
+                    raw_bytes=cached_bytes,
                     job_id=job_id,
                     images_dir=images_dir,
-                    fallback_title=cached_docx.stem,
+                    settings=settings,
+                    companion_dir=companion_dir,
+                )
+                if not req.use_doc_images:
+                    article["cover_image_url"] = ""
+                    article["cover_local_path"] = ""
+                    article["extracted_doc_images"] = 0
+                    for s in article["sections"]:
+                        s["need_image"] = False
+                        s["image_url"] = ""
+                        s["image_local_path"] = ""
+                else:
+                    ext_cnt = article.get("extracted_doc_images", 0)
+                    if ext_cnt > 0:
+                        push_log(f"已从 HTML/MHTML 网页中成功提取 {ext_cnt} 张正文原图并自动挂载！")
+                    else:
+                        push_log("该 HTML 网页中未检测到内嵌正文大图。")
+
+            elif cached_type == "docx" and cached_bytes is not None and req.use_doc_images:
+                push_log(f"正在免 API 解析 Word《{cached_name}》并提取内嵌图片...")
+                article = parse_docx_direct_to_article(
+                    raw_bytes=cached_bytes,
+                    job_id=job_id,
+                    images_dir=images_dir,
+                    fallback_title=Path(cached_name or "report").stem,
                 )
                 ext_cnt = article.get("extracted_doc_images", 0)
                 if ext_cnt > 0:
-                    push_log(f"已从 Word 文档原样提取出 {ext_cnt} 张内嵌图片（保留原始比例）并自动挂载封面与正文！")
-                else:
-                    push_log("该 Word 文档内未检测到内嵌图片。")
+                    push_log(f"已从 Word 文档原样提取出 {ext_cnt} 张内嵌图片！")
+
             else:
-                push_log("正在免 API 解析文本标题、小节排版并清理外链引用角标...")
+                push_log("正在免 API 解析文本标题、小节排版并清理外链角标...")
                 article = parse_text_direct_to_article(req.raw_text)
 
             has_any_doc_img = bool(article.get("extracted_doc_images", 0) > 0)
@@ -257,11 +352,11 @@ async def api_rewrite(req: RewriteRequest) -> Dict[str, Any]:
                 desired_inline = max(1, req.image_count - 1) if req.image_count >= 2 else 1
                 for i, sec in enumerate(article["sections"]):
                     sec["need_image"] = i < desired_inline
-                push_log(f"原文档无内嵌图片，正在使用免 Key 生图通道自动补充 {req.image_count} 张配图...")
+                push_log(f"文档内无自带配图，正在使用免 Key 通道自动补充 {req.image_count} 张配图...")
                 article = await populate_article_images(job_id, article, images_dir, settings)
                 push_log("免 Key 封面与插图补充完成！")
 
-        # 分支 B：调用大模型 API 深度改写模式
+        # 分支 B：调用大模型 API 二次改写模式
         else:
             cleaned_doc = clean_research_noise(req.raw_text)
             push_log(f"正在调用大模型 API 按【{account['name']}】赛道人设改写报告...")
@@ -275,12 +370,17 @@ async def api_rewrite(req: RewriteRequest) -> Dict[str, Any]:
                 extra_note=req.extra_note,
             )
             reused_cnt = 0
-            if cached_docx is not None and req.use_doc_images:
-                reused_cnt = _attach_docx_images_onto_rewritten_article(
-                    cached_docx.read_bytes(), job_id, images_dir, article
-                )
+            if req.use_doc_images and cached_bytes is not None:
+                if cached_type == "html":
+                    src_art = await parse_html_direct_to_article(
+                        cached_name or "report.html", cached_bytes, job_id, images_dir, settings, companion_dir
+                    )
+                    reused_cnt = _merge_extracted_images_onto_article(src_art, article)
+                elif cached_type == "docx":
+                    src_art = parse_docx_direct_to_article(cached_bytes, job_id, images_dir)
+                    reused_cnt = _merge_extracted_images_onto_article(src_art, article)
                 if reused_cnt > 0:
-                    push_log(f"已将原 Word 文档中的 {reused_cnt} 张内嵌图片挂载至改写后的正文中！")
+                    push_log(f"已将原文档中的 {reused_cnt} 张内嵌图片挂载至改写后的正文中！")
 
             if reused_cnt == 0 and req.auto_fill_missing_images and img_cnt > 0:
                 push_log(f"正在自动生成 16:9 封面与正文插图（共 {img_cnt} 张）...")

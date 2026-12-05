@@ -73,7 +73,7 @@
       <div class="section-header">
         <div>
           <span class="step-pill">第 2 步</span>
-          <h2>导入 Gemini 生成的文档（自动提取 Word 内嵌图片，无需配置 API）</h2>
+          <h2>导入 Gemini 另存为的网页 (.html / .mhtml) 或 Word / MD 文档</h2>
         </div>
         <div class="header-right-tools">
           <button type="button" id="btnCopyGeminiPrompt" class="btn btn-sm btn-outline" title="没有 API 也能改写：一键复制专属指令发给 Gemini 网页版，再把生成的文档导回即可">
@@ -85,10 +85,10 @@
 
       <div class="input-split">
         <div id="dropZone" class="drop-zone">
-          <input type="file" id="fileInput" accept=".docx,.md,.markdown,.txt" hidden />
+          <input type="file" id="fileInput" accept=".html,.htm,.mhtml,.mht,.docx,.md,.markdown,.txt" multiple hidden />
           <div class="drop-icon">🖼️📄</div>
-          <p class="drop-title">拖拽 Gemini 导出的 Word (.docx) / MD / TXT 到此处</p>
-          <p class="drop-sub">支持<strong>自动提取 .docx 文档里面的所有原图与图表</strong>（保留原始比例），或 <button type="button" id="btnPickFile" class="link-btn">点击选择文件</button></p>
+          <p class="drop-title">拖拽另存为的 HTML / MHTML 网页 或 Word (.docx) / MD 到此处</p>
+          <p class="drop-sub">自动过滤网页侧边栏噪音并<strong>提取网页/文档内的所有原图与图表</strong>（若另存为 .html 也可连同 _files 文件夹一起拖入），或 <button type="button" id="btnPickFile" class="link-btn">点击选择文件</button></p>
           <div id="fileParsedInfo" class="file-parsed-pill hidden"></div>
         </div>
 
@@ -111,7 +111,7 @@
 
         <label class="checkbox-label">
           <input type="checkbox" id="chkUseDocImages" checked />
-          优先使用 Word 文档自带图片
+          优先使用 HTML / Word 自带原图
         </label>
 
         <div class="field-inline">
