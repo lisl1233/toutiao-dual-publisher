@@ -67,6 +67,7 @@ class RewriteRequest(BaseModel):
     process_mode: str = "direct"
     upload_token: str = ""
     use_doc_images: bool = True
+    render_tables_as_images: bool = True
     auto_fill_missing_images: bool = True
     word_range: str = "1600-2400"
     image_count: int = 3
@@ -187,7 +188,9 @@ async def api_parse_file(
             (bundle_dir / "_meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
 
             text, stats = preview_html_document(orig_name, raw_bytes, companion_dir=companion_dir)
-            img_note = f"，检测到网页内含 {stats['embedded_images']} 张正文配图" if stats.get("embedded_images") else ""
+            img_note = f"，检测到网页内含 {stats['embedded_images']} 张配图" if stats.get("embedded_images") else ""
+            if stats.get("table_count"):
+                img_note += f"、{stats['table_count']} 张数据表格"
             if stats.get("missing_companion_images") and not stats.get("embedded_images"):
                 img_note += (
                     f"（另有 {stats['missing_companion_images']} 张本地相对路径图未找到伴生文件夹，"
@@ -204,6 +207,8 @@ async def api_parse_file(
 
             text, stats = parse_uploaded_document(orig_name, raw_bytes)
             img_note = f"，检测到文档内嵌 {stats['embedded_images']} 张图片" if stats.get("embedded_images") else ""
+            if stats.get("table_count"):
+                img_note += f"、{stats['table_count']} 张数据表格"
             push_log(f"成功加载《{orig_name}》（{stats['doc_type']}，共 {stats['char_count']} 字{img_note}）")
             return {"text": text, "stats": stats, "upload_token": bundle_id}
 
@@ -315,46 +320,73 @@ async def api_rewrite(req: RewriteRequest) -> Dict[str, Any]:
                     images_dir=images_dir,
                     settings=settings,
                     companion_dir=companion_dir,
+                    render_tables_as_images=req.render_tables_as_images,
                 )
                 if not req.use_doc_images:
                     article["cover_image_url"] = ""
                     article["cover_local_path"] = ""
                     article["extracted_doc_images"] = 0
                     for s in article["sections"]:
-                        s["need_image"] = False
-                        s["image_url"] = ""
-                        s["image_local_path"] = ""
+                        if not s.get("is_table_image"):
+                            s["need_image"] = False
+                            s["image_url"] = ""
+                            s["image_local_path"] = ""
                 else:
                     ext_cnt = article.get("extracted_doc_images", 0)
-                    if ext_cnt > 0:
-                        push_log(f"已从 HTML/MHTML 网页中成功提取 {ext_cnt} 张正文原图并自动挂载！")
+                    tbl_cnt = article.get("rendered_table_images", 0)
+                    if ext_cnt > 0 or tbl_cnt > 0:
+                        push_log(f"已从网页中提取 {ext_cnt} 张原图，并将 {tbl_cnt} 张数据表格渲染为高清图插入正文！")
                     else:
                         push_log("该 HTML 网页中未检测到内嵌正文大图。")
 
-            elif cached_type == "docx" and cached_bytes is not None and req.use_doc_images:
-                push_log(f"正在免 API 解析 Word《{cached_name}》并提取内嵌图片...")
+            elif cached_type == "docx" and cached_bytes is not None and (req.use_doc_images or req.render_tables_as_images):
+                push_log(f"正在免 API 解析 Word《{cached_name}》并处理原图与数据表格...")
                 article = parse_docx_direct_to_article(
                     raw_bytes=cached_bytes,
                     job_id=job_id,
                     images_dir=images_dir,
                     fallback_title=Path(cached_name or "report").stem,
+                    render_tables_as_images=req.render_tables_as_images,
                 )
+                if not req.use_doc_images:
+                    article["cover_image_url"] = ""
+                    article["cover_local_path"] = ""
+                    article["extracted_doc_images"] = 0
+                    for s in article["sections"]:
+                        if not s.get("is_table_image"):
+                            s["need_image"] = False
+                            s["image_url"] = ""
+                            s["image_local_path"] = ""
                 ext_cnt = article.get("extracted_doc_images", 0)
-                if ext_cnt > 0:
-                    push_log(f"已从 Word 文档原样提取出 {ext_cnt} 张内嵌图片！")
+                tbl_cnt = article.get("rendered_table_images", 0)
+                if ext_cnt > 0 or tbl_cnt > 0:
+                    push_log(f"已从 Word 提取 {ext_cnt} 张原图，并将 {tbl_cnt} 张数据表格渲染为高清图插入正文！")
 
             else:
-                push_log("正在免 API 解析文本标题、小节排版并清理外链角标...")
-                article = parse_text_direct_to_article(req.raw_text)
+                push_log("正在免 API 解析文本标题、小节排版与 Markdown 表格...")
+                article = parse_text_direct_to_article(
+                    req.raw_text,
+                    job_id=job_id,
+                    images_dir=images_dir,
+                    render_tables_as_images=req.render_tables_as_images,
+                )
+                if article.get("rendered_table_images", 0) > 0:
+                    push_log(f"已将文本中的 {article['rendered_table_images']} 张 Markdown 数据表格自动渲染为高清图！")
 
-            has_any_doc_img = bool(article.get("extracted_doc_images", 0) > 0)
-            if not has_any_doc_img and req.auto_fill_missing_images and req.image_count > 0:
+            has_any_photo_img = bool(article.get("extracted_doc_images", 0) > 0)
+            if not has_any_photo_img and req.auto_fill_missing_images and req.image_count > 0:
                 desired_inline = max(1, req.image_count - 1) if req.image_count >= 2 else 1
-                for i, sec in enumerate(article["sections"]):
-                    sec["need_image"] = i < desired_inline
-                push_log(f"文档内无自带配图，正在使用免 Key 通道自动补充 {req.image_count} 张配图...")
+                existing_inline = sum(1 for s in article["sections"] if s.get("need_image"))
+                need_more = max(0, desired_inline - existing_inline)
+                for sec in article["sections"]:
+                    if need_more <= 0:
+                        break
+                    if not sec.get("need_image"):
+                        sec["need_image"] = True
+                        need_more -= 1
+                push_log("正在使用免 Key 通道自动补齐封面图与缺失插图...")
                 article = await populate_article_images(job_id, article, images_dir, settings)
-                push_log("免 Key 封面与插图补充完成！")
+                push_log("封面与插图补充完成！")
 
         # 分支 B：调用大模型 API 二次改写模式
         else:
@@ -373,11 +405,22 @@ async def api_rewrite(req: RewriteRequest) -> Dict[str, Any]:
             if req.use_doc_images and cached_bytes is not None:
                 if cached_type == "html":
                     src_art = await parse_html_direct_to_article(
-                        cached_name or "report.html", cached_bytes, job_id, images_dir, settings, companion_dir
+                        cached_name or "report.html",
+                        cached_bytes,
+                        job_id,
+                        images_dir,
+                        settings,
+                        companion_dir,
+                        render_tables_as_images=req.render_tables_as_images,
                     )
                     reused_cnt = _merge_extracted_images_onto_article(src_art, article)
                 elif cached_type == "docx":
-                    src_art = parse_docx_direct_to_article(cached_bytes, job_id, images_dir)
+                    src_art = parse_docx_direct_to_article(
+                        cached_bytes,
+                        job_id,
+                        images_dir,
+                        render_tables_as_images=req.render_tables_as_images,
+                    )
                     reused_cnt = _merge_extracted_images_onto_article(src_art, article)
                 if reused_cnt > 0:
                     push_log(f"已将原文档中的 {reused_cnt} 张内嵌图片挂载至改写后的正文中！")

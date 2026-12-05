@@ -260,9 +260,10 @@ async def populate_article_images(
 ) -> Dict[str, Any]:
     images_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Cover image
+    # 1. Cover image (only generate if not already extracted from doc)
     cover_file = images_dir / "cover.jpg"
-    await generate_single_image(
+    if not article.get("cover_local_path") or not Path(article["cover_local_path"]).exists():
+        await generate_single_image(
         prompt_en=article.get("cover_prompt_en", ""),
         caption_zh=article.get("title", ""),
         article_title=article.get("summary", "")[:32],
@@ -270,12 +271,14 @@ async def populate_article_images(
         settings=settings,
         slot_seed=0,
     )
-    article["cover_local_path"] = str(cover_file.resolve())
-    article["cover_image_url"] = f"/api/jobs/{job_id}/images/cover.jpg?v=1"
+        article["cover_local_path"] = str(cover_file.resolve())
+        article["cover_image_url"] = f"/api/jobs/{job_id}/images/cover.jpg?v=1"
 
-    # 2. Section inline images
+    # 2. Section inline images (preserve any section that already has an extracted photo or rendered table image!)
     for idx, sec in enumerate(article.get("sections") or []):
         if not sec.get("need_image"):
+            continue
+        if sec.get("image_local_path") and Path(sec["image_local_path"]).exists():
             continue
         sec_filename = f"section_{idx}.jpg"
         sec_path = images_dir / sec_filename

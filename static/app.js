@@ -5,6 +5,7 @@ const state = {
   sessionDetails: { account_1: {}, account_2: {} },
   currentUploadToken: "",
   currentEmbeddedImages: 0,
+  currentTableCount: 0,
   lastUploadedLength: 0,
   currentJobId: null,
   currentArticle: null,
@@ -340,14 +341,16 @@ async function handleFileUploadList(fileItems) {
     if (!res.ok) throw new Error(data.detail || "文件解析失败");
     state.currentUploadToken = data.upload_token || "";
     state.currentEmbeddedImages = data.stats?.embedded_images || 0;
+    state.currentTableCount = data.stats?.table_count || 0;
 
     $("rawTextInput").value = data.text;
     state.lastUploadedLength = data.text.trim().length;
     $("docCharCounter").textContent = `当前 ${data.stats.char_count} 字`;
 
-    const imgBadge = state.currentEmbeddedImages > 0
-      ? `，内含 ${state.currentEmbeddedImages} 张原图可直接发布`
-      : "";
+    const parts = [];
+    if (state.currentEmbeddedImages > 0) parts.push(`${state.currentEmbeddedImages} 张原图`);
+    if (state.currentTableCount > 0) parts.push(`${state.currentTableCount} 张数据表`);
+    const imgBadge = parts.length > 0 ? `，检测到 ${parts.join(" + ")}` : "";
     pill.textContent = `已加载：${data.stats.filename}（${data.stats.char_count} 字${imgBadge}）`;
     updatePrimaryActionButtonLabel();
   } catch (err) {
@@ -391,9 +394,10 @@ function renderArticlePreview(article) {
   updateTitleCounter();
 
   const curName = getSelectedAccountName();
-  const docImgTip = article.extracted_doc_images > 0
-    ? ` · 已挂载文档原图 ${article.extracted_doc_images} 张`
-    : "";
+  const metaTips = [];
+  if (article.extracted_doc_images > 0) metaTips.push(`原图 ${article.extracted_doc_images} 张`);
+  if (article.rendered_table_images > 0) metaTips.push(`高清表格图 ${article.rendered_table_images} 张`);
+  const docImgTip = metaTips.length > 0 ? ` · 已挂载 ${metaTips.join(" + ")}` : "";
   $("rewriteStatsMeta").textContent = `目标账号：${curName} · 正文约 ${article.word_count || 0} 字${docImgTip}`;
 
   const btBar = $("backupTitlesBar");
@@ -431,12 +435,13 @@ function renderArticlePreview(article) {
             <img src="${sec.image_url}" id="secImg_${idx}" alt="正文配图" />
           </div>
           <div class="cover-controls">
-            <strong>第 ${idx + 1} 节配图（${sec.image_caption_zh || "正文插图"}）</strong>
-            <textarea class="section-prompt-input" rows="2">${sec.image_prompt_en || ""}</textarea>
+            <strong>${sec.is_table_image ? `📊 第 ${idx + 1} 节 · 数据表格高清图` : `第 ${idx + 1} 节配图（${sec.image_caption_zh || "正文插图"}）`}</strong>
+            <p class="muted-small ${sec.is_table_image ? "" : "hidden"}">已由原报告表格自动渲染为高清财经卡片，手机端阅读清晰不乱码。</p>
+            <textarea class="section-prompt-input ${sec.is_table_image ? "hidden" : ""}" rows="2">${sec.image_prompt_en || ""}</textarea>
             <div class="img-btn-row">
-              <button type="button" class="btn btn-sm btn-secondary" data-redraw-sec="${idx}">免 Key AI 重绘</button>
+              <button type="button" class="btn btn-sm btn-secondary ${sec.is_table_image ? "hidden" : ""}" data-redraw-sec="${idx}">免 Key AI 重绘</button>
               <label class="btn btn-sm btn-outline file-btn-label">
-                换本地图
+                换本地图替换
                 <input type="file" accept="image/*" data-upload-sec="${idx}" hidden />
               </label>
             </div>
@@ -551,6 +556,7 @@ function bindRewriteAndDeliverEvents() {
           process_mode: $("processModeSelect").value,
           upload_token: state.currentUploadToken,
           use_doc_images: $("chkUseDocImages").checked,
+          render_tables_as_images: $("chkRenderTables") ? $("chkRenderTables").checked : true,
           auto_fill_missing_images: $("chkAutoImages").checked,
           word_range: $("wordRangeSelect").value,
           image_count: parseInt($("imageCountSelect").value, 10),

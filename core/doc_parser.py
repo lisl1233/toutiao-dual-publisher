@@ -5,6 +5,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import docx
 from PIL import Image
 
+from core.table_renderer import render_table_to_image
+
 BLIP_TAG = "{http://schemas.openxmlformats.org/drawingml/2006/main}blip"
 R_EMBED_ATTR = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}embed"
 IMAGEDATA_TAG = "{urn:schemas-microsoft-com:vml}imagedata"
@@ -21,7 +23,6 @@ def _decode_text_bytes(raw_bytes: bytes) -> str:
 
 
 def clean_toutiao_line(text: str) -> str:
-    """剥离 Deep Research 残留的外链网址与学术引用角标，避免触发头条外链审核拦截。"""
     text = re.sub(r"https?://\S+", "", text)
     text = re.sub(r"\[\d+(?:,\s*\d+)*\]", "", text)
     text = re.sub(r"【\d+†[^】]*】", "", text)
@@ -36,11 +37,9 @@ def clean_research_noise(text: str) -> str:
 
 
 def _save_image_blob_preserving_ratio(raw_bytes: bytes, dest_path: Path, max_side: int = 1600) -> bool:
-    """保存文档内嵌图片，保留原始长宽比（避免裁断图表/示意图），并将透明背景合成纯白底。"""
     try:
         img = Image.open(io.BytesIO(raw_bytes))
         if img.width < 48 or img.height < 48:
-            # 忽略极小的装饰性小图标或分隔点
             return False
 
         if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
@@ -77,11 +76,11 @@ def _extract_rids_from_xml_element(xml_el: Any) -> List[str]:
     return rids
 
 
-def count_docx_images(raw_bytes: bytes) -> int:
+def count_docx_images_and_tables(raw_bytes: bytes) -> Tuple[int, int]:
     try:
         document = docx.Document(io.BytesIO(raw_bytes))
         seen = set()
-        count = 0
+        img_count = 0
         for r_id in _extract_rids_from_xml_element(document.element.body):
             if r_id in seen:
                 continue
@@ -91,13 +90,15 @@ def count_docx_images(raw_bytes: bytes) -> int:
             try:
                 im = Image.open(io.BytesIO(part.blob))
                 if im.width >= 48 and im.height >= 48:
-                    count += 1
+                    img_count += 1
                     seen.add(r_id)
             except Exception:
                 continue
-        return count
+
+        tbl_count = sum(1 for t in document.tables if len(t.rows) >= 2 and len(t.columns) >= 2)
+        return img_count, tbl_count
     except Exception:
-        return 0
+        return 0, 0
 
 
 def _paragraph_with_bold_markdown(para: Any) -> str:
@@ -113,27 +114,33 @@ def _paragraph_with_bold_markdown(para: Any) -> str:
         else:
             chunks.append(txt)
     joined = "".join(chunks).strip()
-    # 合并相邻加粗标记 **A****B** -> **AB**
     joined = re.sub(r"\*\*\s*\*\*", "", joined)
     return joined
 
 
-def _table_to_readable_lines(table: Any) -> List[str]:
+def _extract_docx_table_matrix(table: Any) -> Tuple[List[str], List[List[str]]]:
     headers: List[str] = []
-    lines: List[str] = []
+    rows: List[List[str]] = []
     for r_idx, row in enumerate(table.rows):
         cells = [re.sub(r"\s+", " ", c.text.strip()) for c in row.cells]
         if not any(cells):
             continue
-        if r_idx == 0:
+        if not headers:
             headers = cells
         else:
-            if headers and len(headers) == len(cells):
-                pairs = [f"{headers[i]}：{cells[i]}" for i in range(len(cells)) if cells[i]]
-                if pairs:
-                    lines.append("• " + " ｜ ".join(pairs))
-            else:
-                lines.append("• " + " ｜ ".join(c for c in cells if c))
+            rows.append(cells)
+    return headers, rows
+
+
+def _table_matrix_to_lines(headers: List[str], rows: List[List[str]]) -> List[str]:
+    lines: List[str] = []
+    for cells in rows:
+        if headers and len(headers) == len(cells):
+            pairs = [f"{headers[i]}：{cells[i]}" for i in range(len(cells)) if cells[i]]
+            if pairs:
+                lines.append("• " + " ｜ ".join(pairs))
+        else:
+            lines.append("• " + " ｜ ".join(c for c in cells if c))
     return lines
 
 
@@ -193,21 +200,43 @@ def _extract_docx_text(raw_bytes: bytes) -> str:
     return "\n\n".join(blocks)
 
 
+def _count_markdown_tables(text: str) -> int:
+    count = 0
+    in_tbl = False
+    tbl_rows = 0
+    for ln in text.splitlines():
+        s = ln.strip()
+        if s.startswith("|") and s.endswith("|") and s.count("|") >= 3:
+            in_tbl = True
+            tbl_rows += 1
+        else:
+            if in_tbl and tbl_rows >= 2:
+                count += 1
+            in_tbl = False
+            tbl_rows = 0
+    if in_tbl and tbl_rows >= 2:
+        count += 1
+    return count
+
+
 def parse_uploaded_document(filename: str, raw_bytes: bytes) -> Tuple[str, dict]:
     suffix = Path(filename).suffix.lower()
     embedded_images = 0
+    table_count = 0
     if suffix == ".docx":
         content = _extract_docx_text(raw_bytes)
-        embedded_images = count_docx_images(raw_bytes)
+        embedded_images, table_count = count_docx_images_and_tables(raw_bytes)
         doc_type = "Word 文档 (.docx)"
     elif suffix in (".md", ".markdown"):
         content = _decode_text_bytes(raw_bytes)
+        table_count = _count_markdown_tables(content)
         doc_type = "Markdown 文档 (.md)"
     elif suffix in (".txt", ""):
         content = _decode_text_bytes(raw_bytes)
+        table_count = _count_markdown_tables(content)
         doc_type = "纯文本文档 (.txt)"
     else:
-        raise ValueError(f"暂不支持该文件后缀 ({suffix})，请拖入 .docx、.md 或 .txt 文件，或直接粘贴正文。")
+        raise ValueError(f"暂不支持该文件后缀 ({suffix})，请拖入 .html、.mhtml、.docx、.md 或 .txt 文件。")
 
     cleaned = clean_research_noise(content)
     stats = {
@@ -216,6 +245,7 @@ def parse_uploaded_document(filename: str, raw_bytes: bytes) -> Tuple[str, dict]
         "char_count": len(cleaned),
         "line_count": len([ln for ln in cleaned.splitlines() if ln.strip()]),
         "embedded_images": embedded_images,
+        "table_count": table_count,
     }
     return cleaned, stats
 
@@ -225,8 +255,8 @@ def parse_docx_direct_to_article(
     job_id: str,
     images_dir: Path,
     fallback_title: str = "",
+    render_tables_as_images: bool = True,
 ) -> Dict[str, Any]:
-    """免 API：直接将带图片的 .docx 文档解析为结构化头条图文，100% 提取并挂载文档原图。"""
     from core.image_provider import _normalize_to_16x9_jpeg
 
     document = docx.Document(io.BytesIO(raw_bytes))
@@ -244,13 +274,15 @@ def parse_docx_direct_to_article(
         "heading": "",
         "paragraphs": [],
         "need_image": False,
+        "is_table_image": False,
         "image_prompt_en": "",
         "image_caption_zh": "",
         "image_url": "",
         "image_local_path": "",
     }
-    extracted_raw_First_blob: Optional[bytes] = None
+    extracted_raw_first_blob: Optional[bytes] = None
     extracted_count = 0
+    rendered_table_count = 0
 
     def flush_current_if_nonempty() -> None:
         nonlocal current_sec
@@ -260,6 +292,7 @@ def parse_docx_direct_to_article(
                 "heading": "",
                 "paragraphs": [],
                 "need_image": False,
+                "is_table_image": False,
                 "image_prompt_en": "",
                 "image_caption_zh": "",
                 "image_url": "",
@@ -281,7 +314,6 @@ def parse_docx_direct_to_article(
             is_h2 = "heading 2" in style_name or "标题 2" in style_name or "heading 3" in style_name or "标题 3" in style_name
 
             if plain_txt:
-                # 自动过滤末尾纯参考文献列表章节
                 if (is_h1 or is_h2) and re.match(r"^(references|sources|bibliography|参考资料|参考文献|引用来源)$", plain_txt, re.I):
                     skip_reference_section = True
                     continue
@@ -300,39 +332,50 @@ def parse_docx_direct_to_article(
                 elif not skip_reference_section:
                     current_sec["paragraphs"].append(formatted_txt)
 
-            # 提取该段落挂载的所有内嵌图片
             if not skip_reference_section:
                 rids = _extract_rids_from_xml_element(child)
                 for r_id in rids:
                     part = document.part.related_parts.get(r_id)
                     if not part or not getattr(part, "blob", None):
                         continue
-                    # 若当前小节已有一张配图，先落盘当前小节，开启新续接小节存放后续图片，确保一张不漏
                     if current_sec["need_image"]:
                         flush_current_if_nonempty()
 
                     sec_idx_preview = len(sections)
-                    temp_name = f"doc_embed_{extracted_count}.jpg"
-                    dest_file = images_dir / temp_name
-                    if _save_image_blob_preserving_ratio(part.blob, dest_file):
-                        if extracted_raw_First_blob is None:
-                            extracted_raw_First_blob = part.blob
+                    std_path = images_dir / f"section_{sec_idx_preview}.jpg"
+                    if _save_image_blob_preserving_ratio(part.blob, std_path):
+                        if extracted_raw_first_blob is None:
+                            extracted_raw_first_blob = part.blob
                         extracted_count += 1
                         current_sec["need_image"] = True
-                        current_sec["image_local_path"] = str(dest_file.resolve())
-                        current_sec["image_url"] = f"/api/jobs/{job_id}/images/{temp_name}?v=1"
+                        current_sec["is_table_image"] = False
+                        current_sec["image_local_path"] = str(std_path.resolve())
+                        current_sec["image_url"] = f"/api/jobs/{job_id}/images/section_{sec_idx_preview}.jpg?v=1"
                         current_sec["image_caption_zh"] = current_sec["heading"] or f"文档原图 {extracted_count}"
                         current_sec["image_prompt_en"] = "Clean editorial illustration matching section topic, 16:9, text-free"
-                        # 同步复制一份标准命名 section_{idx}.jpg 便于前端重绘覆盖
-                        std_path = images_dir / f"section_{sec_idx_preview}.jpg"
-                        if std_path != dest_file:
-                            std_path.write_bytes(dest_file.read_bytes())
-                            current_sec["image_local_path"] = str(std_path.resolve())
-                            current_sec["image_url"] = f"/api/jobs/{job_id}/images/section_{sec_idx_preview}.jpg?v=1"
+                        flush_current_if_nonempty()
 
         elif isinstance(child, CT_Tbl) and not skip_reference_section:
             table = Table(child, document)
-            for row_line in _table_to_readable_lines(table):
+            headers, rows = _extract_docx_table_matrix(table)
+            if render_tables_as_images and len(headers) >= 2 and len(rows) >= 1:
+                if current_sec["need_image"]:
+                    flush_current_if_nonempty()
+                sec_idx_preview = len(sections)
+                std_path = images_dir / f"section_{sec_idx_preview}.jpg"
+                cap = current_sec["heading"] or f"核心数据对比表 {rendered_table_count + 1}"
+                if render_table_to_image(headers, rows, std_path, caption=cap):
+                    rendered_table_count += 1
+                    current_sec["need_image"] = True
+                    current_sec["is_table_image"] = True
+                    current_sec["image_local_path"] = str(std_path.resolve())
+                    current_sec["image_url"] = f"/api/jobs/{job_id}/images/section_{sec_idx_preview}.jpg?v=1"
+                    current_sec["image_caption_zh"] = f"数据表格渲染图 {rendered_table_count}"
+                    current_sec["image_prompt_en"] = "Data comparison infographic card"
+                    flush_current_if_nonempty()
+                    continue
+
+            for row_line in _table_matrix_to_lines(headers, rows):
                 cleaned_row = clean_toutiao_line(row_line)
                 if cleaned_row:
                     current_sec["paragraphs"].append(cleaned_row)
@@ -345,14 +388,12 @@ def parse_docx_direct_to_article(
     for idx, s in enumerate(sections):
         s["index"] = idx
 
-    # 若文档内有原图，自动把第一张原图生成一份 16:9 封面主图
     cover_url = ""
     cover_local = ""
-    if extracted_raw_First_blob is not None:
+    if extracted_raw_first_blob is not None:
         cover_path = images_dir / "cover.jpg"
         try:
-            # 白色或柔化背景居中适配/裁切为封面
-            im = Image.open(io.BytesIO(extracted_raw_First_blob))
+            im = Image.open(io.BytesIO(extracted_raw_first_blob))
             if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
                 rgba = im.convert("RGBA")
                 bg = Image.new("RGB", rgba.size, (255, 255, 255))
@@ -361,7 +402,7 @@ def parse_docx_direct_to_article(
                 bg.save(buf, format="JPEG", quality=92)
                 _normalize_to_16x9_jpeg(buf.getvalue(), cover_path)
             else:
-                _normalize_to_16x9_jpeg(extracted_raw_First_blob, cover_path)
+                _normalize_to_16x9_jpeg(extracted_raw_first_blob, cover_path)
             cover_local = str(cover_path.resolve())
             cover_url = f"/api/jobs/{job_id}/images/cover.jpg?v=1"
         except Exception:
@@ -380,11 +421,16 @@ def parse_docx_direct_to_article(
         "sections": sections,
         "word_count": total_chars,
         "extracted_doc_images": extracted_count,
+        "rendered_table_images": rendered_table_count,
     }
 
 
-def parse_text_direct_to_article(raw_text: str) -> Dict[str, Any]:
-    """免 API：将粘贴的 Markdown 或纯文本直接拆分为头条小节结构并清洗外链角标。"""
+def parse_text_direct_to_article(
+    raw_text: str,
+    job_id: str = "",
+    images_dir: Optional[Path] = None,
+    render_tables_as_images: bool = True,
+) -> Dict[str, Any]:
     lines = [ln.strip() for ln in clean_research_noise(raw_text).splitlines()]
     article_title = ""
     backup_titles: List[str] = []
@@ -393,6 +439,7 @@ def parse_text_direct_to_article(raw_text: str) -> Dict[str, Any]:
         "heading": "",
         "paragraphs": [],
         "need_image": False,
+        "is_table_image": False,
         "image_prompt_en": "Clean editorial photography, modern insight, 16:9, text-free, no watermark",
         "image_caption_zh": "",
         "image_url": "",
@@ -400,34 +447,72 @@ def parse_text_direct_to_article(raw_text: str) -> Dict[str, Any]:
     }
 
     skip_refs = False
-    table_headers: List[str] = []
+    rendered_table_count = 0
+    md_table_buffer: List[List[str]] = []
+
+    def flush_sec() -> None:
+        nonlocal current_sec
+        if current_sec["heading"] or current_sec["paragraphs"] or current_sec["need_image"]:
+            sections.append(current_sec)
+            current_sec = {
+                "heading": "",
+                "paragraphs": [],
+                "need_image": False,
+                "is_table_image": False,
+                "image_prompt_en": "Clean editorial photography, modern insight, 16:9, text-free, no watermark",
+                "image_caption_zh": "",
+                "image_url": "",
+                "image_local_path": "",
+            }
+
+    def flush_md_table() -> None:
+        nonlocal md_table_buffer, rendered_table_count
+        if not md_table_buffer:
+            return
+        headers = md_table_buffer[0]
+        rows = md_table_buffer[1:]
+        md_table_buffer = []
+        if not rows:
+            return
+
+        if render_tables_as_images and images_dir is not None and job_id and len(headers) >= 2:
+            if current_sec["need_image"]:
+                flush_sec()
+            sec_idx_preview = len(sections)
+            images_dir.mkdir(parents=True, exist_ok=True)
+            std_path = images_dir / f"section_{sec_idx_preview}.jpg"
+            cap = current_sec["heading"] or f"核心数据对比表 {rendered_table_count + 1}"
+            if render_table_to_image(headers, rows, std_path, caption=cap):
+                rendered_table_count += 1
+                current_sec["need_image"] = True
+                current_sec["is_table_image"] = True
+                current_sec["image_local_path"] = str(std_path.resolve())
+                current_sec["image_url"] = f"/api/jobs/{job_id}/images/section_{sec_idx_preview}.jpg?v=1"
+                current_sec["image_caption_zh"] = f"数据表格渲染图 {rendered_table_count}"
+                flush_sec()
+                return
+
+        for row_line in _table_matrix_to_lines(headers, rows):
+            cleaned_r = clean_toutiao_line(row_line)
+            if cleaned_r and not skip_refs:
+                current_sec["paragraphs"].append(cleaned_r)
 
     for ln in lines:
         if not ln:
-            table_headers = []
+            flush_md_table()
             continue
-        # 跳过之前预览占位标记
-        if re.match(r"^\[文档内嵌图片\s*\d+\]$", ln):
+        if re.match(r"^\[(文档内嵌图片|网页内嵌图片|网页远程配图)\s*\d+\]$", ln):
             continue
 
-        # 处理 Markdown 表格行
         if ln.startswith("|") and ln.endswith("|"):
             cells = [c.strip() for c in ln.strip("|").split("|")]
             if all(re.match(r"^[-:]+$", c) for c in cells if c):
                 continue
-            if not table_headers:
-                table_headers = cells
-            else:
-                if len(table_headers) == len(cells):
-                    row_str = "• " + " ｜ ".join(f"{table_headers[i]}：{cells[i]}" for i in range(len(cells)) if cells[i])
-                else:
-                    row_str = "• " + " ｜ ".join(c for c in cells if c)
-                cleaned_r = clean_toutiao_line(row_str)
-                if cleaned_r and not skip_refs:
-                    current_sec["paragraphs"].append(cleaned_r)
+            if not skip_refs:
+                md_table_buffer.append(cells)
             continue
         else:
-            table_headers = []
+            flush_md_table()
 
         heading_match = re.match(r"^(#{1,4})\s+(.+)$", ln)
         if heading_match:
@@ -442,17 +527,7 @@ def parse_text_direct_to_article(raw_text: str) -> Dict[str, Any]:
                 if len(h_txt) > 30:
                     backup_titles.append(h_txt[-28:])
                 continue
-            if current_sec["heading"] or current_sec["paragraphs"]:
-                sections.append(current_sec)
-                current_sec = {
-                    "heading": "",
-                    "paragraphs": [],
-                    "need_image": False,
-                    "image_prompt_en": "Clean editorial photography, modern insight, 16:9, text-free, no watermark",
-                    "image_caption_zh": "",
-                    "image_url": "",
-                    "image_local_path": "",
-                }
+            flush_sec()
             current_sec["heading"] = h_txt
             current_sec["image_caption_zh"] = h_txt
             continue
@@ -471,8 +546,8 @@ def parse_text_direct_to_article(raw_text: str) -> Dict[str, Any]:
 
         current_sec["paragraphs"].append(cleaned_para)
 
-    if current_sec["heading"] or current_sec["paragraphs"]:
-        sections.append(current_sec)
+    flush_md_table()
+    flush_sec()
 
     if not sections and raw_text.strip():
         sections.append(
@@ -480,6 +555,7 @@ def parse_text_direct_to_article(raw_text: str) -> Dict[str, Any]:
                 "heading": "",
                 "paragraphs": [clean_toutiao_line(p) for p in raw_text.splitlines() if clean_toutiao_line(p)],
                 "need_image": False,
+                "is_table_image": False,
                 "image_prompt_en": "Clean editorial photography, 16:9, text-free",
                 "image_caption_zh": "正文配图",
                 "image_url": "",
@@ -507,4 +583,5 @@ def parse_text_direct_to_article(raw_text: str) -> Dict[str, Any]:
         "sections": sections,
         "word_count": total_chars,
         "extracted_doc_images": 0,
+        "rendered_table_images": rendered_table_count,
     }

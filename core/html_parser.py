@@ -9,6 +9,7 @@ import httpx
 from lxml import html as lxml_html
 from PIL import Image
 
+from core.table_renderer import render_table_to_image
 from core.doc_parser import (
     _save_image_blob_preserving_ratio,
     clean_toutiao_line,
@@ -391,6 +392,23 @@ def _inline_text_with_bold(el: Any) -> str:
     return clean_toutiao_line(joined)
 
 
+def _extract_html_table_matrix(table_el: Any) -> Tuple[List[str], List[List[str]]]:
+    headers: List[str] = []
+    rows: List[List[str]] = []
+    for tr in table_el.xpath(".//tr"):
+        cells = [
+            re.sub(r"\s+", " ", (c.text_content() or "").strip())
+            for c in tr.xpath("./th | ./td")
+        ]
+        if not any(cells):
+            continue
+        if not headers:
+            headers = cells
+        else:
+            rows.append(cells)
+    return headers, rows
+
+
 def _html_table_to_lines(table_el: Any) -> List[str]:
     headers: List[str] = []
     out: List[str] = []
@@ -438,6 +456,7 @@ def preview_html_document(
 
     blocks: List[str] = []
     img_resolved_count = 0
+    table_count = 0
     remote_img_urls: List[str] = []
     missing_local_imgs = 0
     skip_refs = False
@@ -476,6 +495,9 @@ def preview_html_document(
             if ptxt and not _is_ui_noise_line(ptxt):
                 blocks.append(f"• {ptxt}" if tag == "li" and not ptxt.startswith("•") else ptxt)
         elif tag == "table" and not skip_refs:
+            th, trs = _extract_html_table_matrix(el)
+            if len(th) >= 2 and len(trs) >= 1:
+                table_count += 1
             t_lines = _html_table_to_lines(el)
             if t_lines:
                 blocks.append("\n".join(t_lines))
@@ -504,6 +526,7 @@ def preview_html_document(
         "char_count": len(preview_text),
         "line_count": len([ln for ln in preview_text.splitlines() if ln.strip()]),
         "embedded_images": total_detected_imgs,
+        "table_count": table_count,
         "missing_companion_images": missing_local_imgs,
     }
     return preview_text, stats
@@ -516,6 +539,7 @@ async def parse_html_direct_to_article(
     images_dir: Path,
     settings: Dict[str, Any],
     companion_dir: Optional[Path] = None,
+    render_tables_as_images: bool = True,
 ) -> Dict[str, Any]:
     from core.image_provider import _normalize_to_16x9_jpeg
 
@@ -551,6 +575,7 @@ async def parse_html_direct_to_article(
 
     first_valid_blob: Optional[bytes] = None
     extracted_count = 0
+    rendered_table_count = 0
     skip_refs = False
     BLOCK_TAGS = {"h1", "h2", "h3", "h4", "p", "li", "blockquote", "table", "img"}
 
@@ -617,6 +642,23 @@ async def parse_html_direct_to_article(
             current_sec["paragraphs"].append(line_out)
 
         elif tag == "table" and not skip_refs:
+            th, trs = _extract_html_table_matrix(el)
+            if render_tables_as_images and len(th) >= 2 and len(trs) >= 1:
+                if current_sec["need_image"]:
+                    flush_section()
+                sec_idx_preview = len(sections)
+                std_name = f"section_{sec_idx_preview}.jpg"
+                dest_file = images_dir / std_name
+                cap = current_sec["heading"] or f"核心数据对比表 {rendered_table_count + 1}"
+                if render_table_to_image(th, trs, dest_file, caption=cap):
+                    rendered_table_count += 1
+                    current_sec["need_image"] = True
+                    current_sec["is_table_image"] = True
+                    current_sec["image_local_path"] = str(dest_file.resolve())
+                    current_sec["image_url"] = f"/api/jobs/{job_id}/images/{std_name}?v=1"
+                    current_sec["image_caption_zh"] = f"数据表格渲染图 {rendered_table_count}"
+                    flush_section()
+                    continue
             for r_line in _html_table_to_lines(el):
                 current_sec["paragraphs"].append(r_line)
 
@@ -643,7 +685,9 @@ async def parse_html_direct_to_article(
                 current_sec["need_image"] = True
                 current_sec["image_local_path"] = str(dest_file.resolve())
                 current_sec["image_url"] = f"/api/jobs/{job_id}/images/{std_name}?v=1"
+                current_sec["is_table_image"] = False
                 current_sec["image_caption_zh"] = alt_txt or current_sec["heading"] or f"网页原图 {extracted_count}"
+                flush_section()
 
     flush_section()
 
@@ -687,4 +731,5 @@ async def parse_html_direct_to_article(
         "sections": sections,
         "word_count": total_chars,
         "extracted_doc_images": extracted_count,
+        "rendered_table_images": rendered_table_count,
     }
