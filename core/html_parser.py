@@ -274,7 +274,9 @@ def _find_local_companion_file(
 
     html_stem = Path(html_filename).stem
     home = Path.home()
+    proj_parent = Path(__file__).resolve().parent.parent.parent
     search_roots = [
+        proj_parent,
         home / "Downloads",
         home / "Desktop",
         home / "Documents",

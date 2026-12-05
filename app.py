@@ -9,10 +9,15 @@ import time
 import uuid
 import webbrowser
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 if sys.platform == "win32":
     asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
@@ -637,7 +642,12 @@ def main() -> None:
     ensure_dirs()
     port = 8765
     url = f"http://127.0.0.1:{port}"
-    push_log(f"双号发布工作台服务启动中，请在浏览器访问：{url}")
+    print("=" * 58, flush=True)
+    print("  今日头条多号防关联 Deep Research 投递工作台已启动", flush=True)
+    print(f"  本地控制台地址: {url}", flush=True)
+    print("  （请保持此窗口开启，关闭窗口即停止后台服务）", flush=True)
+    print("=" * 58, flush=True)
+    push_log(f"发布工作台服务运行中，浏览器访问地址：{url}")
     if os.environ.get("NO_AUTO_BROWSER") != "1":
         threading.Timer(1.2, lambda: webbrowser.open(url)).start()
     uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
