@@ -2,6 +2,7 @@ const state = {
   selectedAccount: "account_1",
   settings: null,
   sessions: { account_1: false, account_2: false },
+  sessionDetails: { account_1: {}, account_2: {} },
   currentJobId: null,
   currentArticle: null,
   logCursor: 0,
@@ -37,6 +38,7 @@ async function fetchInitialState() {
   const data = await res.json();
   state.settings = data.settings;
   state.sessions = data.account_sessions;
+  state.sessionDetails = data.account_session_details || { account_1: {}, account_2: {} };
   renderAccountsUI();
   syncSettingsForm();
 }
@@ -56,7 +58,8 @@ function renderAccountsUI() {
 
     const badge = $("badge_" + accId);
     if (state.sessions[accId]) {
-      badge.textContent = "已保存登录态";
+      const uname = state.sessionDetails?.[accId]?.username;
+      badge.textContent = uname ? `已登录：${uname}` : "已保存登录态";
       badge.className = "session-badge ok";
     } else {
       badge.textContent = "首次需扫码";
@@ -118,6 +121,7 @@ function bindAccountEvents() {
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || "登录窗口启动失败");
         state.sessions[accId] = Boolean(data.logged_in);
+        state.sessionDetails[accId] = { logged_in: Boolean(data.logged_in), username: data.username || "" };
         renderAccountsUI();
       } catch (err) {
         alert("启动扫码登录失败：" + err.message);
@@ -567,6 +571,31 @@ function bindModalEvents() {
     state.settings = data.settings;
     $("settingsModal").classList.add("hidden");
   });
+
+  if ($("btnGitPull")) {
+    $("btnGitPull").addEventListener("click", async () => {
+      const btn = $("btnGitPull");
+      btn.disabled = true;
+      const orig = btn.textContent;
+      btn.textContent = "正在拉取...";
+      try {
+        const res = await fetch("/api/git-pull", { method: "POST" });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "拉取失败");
+        if (data.already_latest) {
+          alert("当前已经是 GitHub 上的最新代码版本！");
+        } else {
+          alert("已成功从 GitHub 同步最新代码！\n\n" + data.output + "\n\n提示：若涉及后端 Python 文件更新，重启一次黑色后台窗口即可生效。");
+          window.location.reload();
+        }
+      } catch (err) {
+        alert("GitHub 同步失败：" + err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = orig;
+      }
+    });
+  }
 
   $("btnClearLogs").addEventListener("click", () => {
     $("logBox").innerHTML = "";

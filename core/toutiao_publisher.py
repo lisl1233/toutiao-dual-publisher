@@ -39,6 +39,22 @@ def _verified_state_file(account_id: str) -> Path:
     return get_profile_dir(account_id) / "state_verified.json"
 
 
+def get_saved_session_info(account_id: str) -> Dict[str, Any]:
+    """返回已验证登录态及创作者昵称信息。"""
+    state_file = _verified_state_file(account_id)
+    if not state_file.exists():
+        return {"logged_in": False, "username": ""}
+    try:
+        data = json.loads(state_file.read_text(encoding="utf-8"))
+        return {
+            "logged_in": bool(data.get("logged_in")),
+            "username": str(data.get("username") or ""),
+            "verified_at": str(data.get("verified_at") or ""),
+        }
+    except Exception:
+        return {"logged_in": False, "username": ""}
+
+
 def has_saved_session(account_id: str) -> bool:
     """仅当真实检测到字节通行证 sessionid Cookie 及创作者后台 DOM 后才视为已登录。"""
     state_file = _verified_state_file(account_id)

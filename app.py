@@ -26,8 +26,10 @@ from core.image_provider import (
     generate_single_image,
     populate_article_images,
 )
+import subprocess
 from core.toutiao_publisher import (
     deliver_to_toutiao,
+    get_saved_session_info,
     has_saved_session,
     open_account_login_browser,
 )
@@ -94,6 +96,10 @@ async def get_state() -> Dict[str, Any]:
     return {
         "settings": settings,
         "account_sessions": acc_status,
+        "account_session_details": {
+            acc_id: get_saved_session_info(acc_id)
+            for acc_id in ("account_1", "account_2")
+        },
     }
 
 
@@ -278,6 +284,36 @@ async def api_deliver(req: DeliverRequest) -> Dict[str, Any]:
         return result
     except Exception as exc:
         push_log(f"投递头条失败: {exc}")
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+
+
+@app.post("/api/git-pull")
+async def api_git_pull() -> Dict[str, Any]:
+    push_log("正在从 GitHub 仓库拉取最新代码更新 (git pull --rebase)...")
+    try:
+        proc = subprocess.run(
+            ["git", "pull", "--rebase"],
+            cwd=str(BASE_DIR),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+        )
+        output = (proc.stdout + "\n" + proc.stderr).strip()
+        if proc.returncode != 0:
+            push_log(f"Git 拉取返回异常: {output}")
+            raise HTTPException(status_code=500, detail=output or "git pull 执行失败")
+        already_latest = "Already up to date" in output or "已经是最新" in output
+        summary = "当前已是最新代码版本，无需更新。" if already_latest else f"成功同步最新更新：{output.splitlines()[-1]}"
+        push_log(summary)
+        return {"ok": True, "already_latest": already_latest, "output": output, "summary": summary}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        push_log(f"Git 同步失败: {exc}")
         raise HTTPException(status_code=500, detail=str(exc))
 
 
