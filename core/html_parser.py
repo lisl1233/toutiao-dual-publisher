@@ -540,6 +540,7 @@ async def parse_html_direct_to_article(
     settings: Dict[str, Any],
     companion_dir: Optional[Path] = None,
     render_tables_as_images: bool = True,
+    watermark_text: str = "",
 ) -> Dict[str, Any]:
     from core.image_provider import _normalize_to_16x9_jpeg
 
@@ -650,7 +651,7 @@ async def parse_html_direct_to_article(
                 std_name = f"section_{sec_idx_preview}.jpg"
                 dest_file = images_dir / std_name
                 cap = current_sec["heading"] or f"核心数据对比表 {rendered_table_count + 1}"
-                if render_table_to_image(th, trs, dest_file, caption=cap):
+                if render_table_to_image(th, trs, dest_file, caption=cap, watermark_text=watermark_text):
                     rendered_table_count += 1
                     current_sec["need_image"] = True
                     current_sec["is_table_image"] = True

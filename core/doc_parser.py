@@ -256,6 +256,7 @@ def parse_docx_direct_to_article(
     images_dir: Path,
     fallback_title: str = "",
     render_tables_as_images: bool = True,
+    watermark_text: str = "",
 ) -> Dict[str, Any]:
     from core.image_provider import _normalize_to_16x9_jpeg
 
@@ -364,7 +365,7 @@ def parse_docx_direct_to_article(
                 sec_idx_preview = len(sections)
                 std_path = images_dir / f"section_{sec_idx_preview}.jpg"
                 cap = current_sec["heading"] or f"核心数据对比表 {rendered_table_count + 1}"
-                if render_table_to_image(headers, rows, std_path, caption=cap):
+                if render_table_to_image(headers, rows, std_path, caption=cap, watermark_text=watermark_text):
                     rendered_table_count += 1
                     current_sec["need_image"] = True
                     current_sec["is_table_image"] = True
@@ -430,6 +431,7 @@ def parse_text_direct_to_article(
     job_id: str = "",
     images_dir: Optional[Path] = None,
     render_tables_as_images: bool = True,
+    watermark_text: str = "",
 ) -> Dict[str, Any]:
     lines = [ln.strip() for ln in clean_research_noise(raw_text).splitlines()]
     article_title = ""
@@ -482,7 +484,7 @@ def parse_text_direct_to_article(
             images_dir.mkdir(parents=True, exist_ok=True)
             std_path = images_dir / f"section_{sec_idx_preview}.jpg"
             cap = current_sec["heading"] or f"核心数据对比表 {rendered_table_count + 1}"
-            if render_table_to_image(headers, rows, std_path, caption=cap):
+            if render_table_to_image(headers, rows, std_path, caption=cap, watermark_text=watermark_text):
                 rendered_table_count += 1
                 current_sec["need_image"] = True
                 current_sec["is_table_image"] = True

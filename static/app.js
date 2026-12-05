@@ -180,6 +180,7 @@ function bindAccountEvents() {
       const acc = state.settings.accounts[accId];
       $("editAccountId").value = accId;
       $("editAccountName").value = acc.name;
+      if ($("editAccountWatermark")) $("editAccountWatermark").value = acc.watermark || "";
       $("editAccountNiche").value = acc.niche;
       $("editAccountPersona").value = acc.persona_prompt;
       $("accountModal").classList.remove("hidden");
@@ -192,6 +193,7 @@ function bindAccountEvents() {
       accounts: {
         [accId]: {
           name: $("editAccountName").value.trim() || "头条账号",
+          watermark: $("editAccountWatermark") ? $("editAccountWatermark").value.trim() : "",
           niche: $("editAccountNiche").value.trim() || "综合赛道",
           persona_prompt: $("editAccountPersona").value.trim(),
         },

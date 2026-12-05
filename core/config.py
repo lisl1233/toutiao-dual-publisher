@@ -27,6 +27,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
         "account_1": {
             "id": "account_1",
             "name": "头条 1 号",
+            "watermark": "",
             "niche": "赛道 A（点击右上角设置你的专属领域）",
             "persona_prompt": (
                 "语气专业犀利、逻辑清晰，擅长从行业数据、底层商业逻辑与趋势推演切入；"
@@ -36,6 +37,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
         "account_2": {
             "id": "account_2",
             "name": "头条 2 号",
+            "watermark": "",
             "niche": "赛道 B（点击右上角设置你的专属领域）",
             "persona_prompt": (
                 "语气平实接地气、有画面感与故事感，擅长从普通人视角、真实应用场景与利弊影响切入；"

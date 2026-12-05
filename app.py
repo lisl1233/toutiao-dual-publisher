@@ -277,6 +277,20 @@ def _merge_extracted_images_onto_article(
     return len(img_sections)
 
 
+def _resolve_account_watermark(account_id: str, account: Dict[str, Any]) -> str:
+    """优先使用账号自定义防盗图署名；若留空则优先取扫码登录的真实头条昵称，其次取账号备注名。"""
+    custom_wm = (account.get("watermark") or "").strip()
+    if custom_wm:
+        return custom_wm
+    acc_name = (account.get("name") or "").strip()
+    sess_uname = (get_saved_session_info(account_id).get("username") or "").strip()
+    if acc_name and acc_name not in ("头条 1 号", "头条 2 号"):
+        return acc_name
+    if sess_uname:
+        return sess_uname
+    return acc_name or account_id
+
+
 def _load_cached_upload(upload_token: str) -> Tuple[Optional[str], Optional[str], Optional[bytes], Optional[Path]]:
     if not upload_token:
         return None, None, None, None
@@ -307,6 +321,7 @@ async def api_rewrite(req: RewriteRequest) -> Dict[str, Any]:
     job_dir.mkdir(parents=True, exist_ok=True)
 
     cached_type, cached_name, cached_bytes, companion_dir = _load_cached_upload(req.upload_token)
+    wm_text = _resolve_account_watermark(req.account_id, account)
 
     try:
         # 分支 A：免 API 本地直解模式（默认）
@@ -321,6 +336,7 @@ async def api_rewrite(req: RewriteRequest) -> Dict[str, Any]:
                     settings=settings,
                     companion_dir=companion_dir,
                     render_tables_as_images=req.render_tables_as_images,
+                    watermark_text=wm_text,
                 )
                 if not req.use_doc_images:
                     article["cover_image_url"] = ""
@@ -347,6 +363,7 @@ async def api_rewrite(req: RewriteRequest) -> Dict[str, Any]:
                     images_dir=images_dir,
                     fallback_title=Path(cached_name or "report").stem,
                     render_tables_as_images=req.render_tables_as_images,
+                    watermark_text=wm_text,
                 )
                 if not req.use_doc_images:
                     article["cover_image_url"] = ""
@@ -369,6 +386,7 @@ async def api_rewrite(req: RewriteRequest) -> Dict[str, Any]:
                     job_id=job_id,
                     images_dir=images_dir,
                     render_tables_as_images=req.render_tables_as_images,
+                    watermark_text=wm_text,
                 )
                 if article.get("rendered_table_images", 0) > 0:
                     push_log(f"已将文本中的 {article['rendered_table_images']} 张 Markdown 数据表格自动渲染为高清图！")
@@ -412,6 +430,7 @@ async def api_rewrite(req: RewriteRequest) -> Dict[str, Any]:
                         settings,
                         companion_dir,
                         render_tables_as_images=req.render_tables_as_images,
+                    watermark_text=wm_text,
                     )
                     reused_cnt = _merge_extracted_images_onto_article(src_art, article)
                 elif cached_type == "docx":
@@ -420,6 +439,7 @@ async def api_rewrite(req: RewriteRequest) -> Dict[str, Any]:
                         job_id,
                         images_dir,
                         render_tables_as_images=req.render_tables_as_images,
+                    watermark_text=wm_text,
                     )
                     reused_cnt = _merge_extracted_images_onto_article(src_art, article)
                 if reused_cnt > 0:
