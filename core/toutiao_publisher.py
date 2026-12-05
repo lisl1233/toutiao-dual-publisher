@@ -3,31 +3,28 @@ import base64
 import html
 import json
 import os
+import random
 import re
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from core.config import get_profile_dir
+from core.fingerprint import build_fingerprint_init_script, generate_account_fingerprint
 
-# 直接访问带回跳参数的头条创作者登录入口：
-# 未登录时会直接展示扫码框；扫码成功后会自动跳转到图文发布页 /profile_v4/graphic/publish
 TOUTIAO_LOGIN_URL = (
     "https://mp.toutiao.com/auth/page/login/"
     "?redirect_url=JTJGcHJvZmlsZV92NCUyRmdyYXBoaWMlMkZwdWJsaXNo"
 )
 TOUTIAO_PUBLISH_URL = "https://mp.toutiao.com/profile_v4/graphic/publish"
 
-STEALTH_INIT_SCRIPT = """
-Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-window.chrome = window.chrome || { runtime: {} };
-"""
-
 AUTH_COOKIE_NAMES = {"sessionid", "sessionid_ss", "sid_tt"}
+
+# 记录最近一次跨号投递时间戳，辅助提示多号错峰保护
+_LAST_DELIVER_RECORD: Dict[str, Any] = {"account_id": "", "timestamp": 0.0}
 
 
 def _clean_env_for_domestic_toutiao() -> Dict[str, str]:
-    """确保访问今日头条始终走国内直连网络，避免本地代理导致异地登录风控。"""
     env = dict(os.environ)
     for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
         env.pop(k, None)
@@ -40,7 +37,6 @@ def _verified_state_file(account_id: str) -> Path:
 
 
 def get_saved_session_info(account_id: str) -> Dict[str, Any]:
-    """返回已验证登录态及创作者昵称信息。"""
     state_file = _verified_state_file(account_id)
     if not state_file.exists():
         return {"logged_in": False, "username": ""}
@@ -56,15 +52,7 @@ def get_saved_session_info(account_id: str) -> Dict[str, Any]:
 
 
 def has_saved_session(account_id: str) -> bool:
-    """仅当真实检测到字节通行证 sessionid Cookie 及创作者后台 DOM 后才视为已登录。"""
-    state_file = _verified_state_file(account_id)
-    if not state_file.exists():
-        return False
-    try:
-        data = json.loads(state_file.read_text(encoding="utf-8"))
-        return bool(data.get("logged_in"))
-    except Exception:
-        return False
+    return bool(get_saved_session_info(account_id).get("logged_in"))
 
 
 def _save_verified_session(account_id: str, username: str = "") -> None:
@@ -93,7 +81,6 @@ def _clear_verified_session(account_id: str) -> None:
 
 
 async def _is_truly_logged_in(ctx: Any, page: Any) -> Tuple[bool, str]:
-    """双重校验：1) 存在字节登录态 Cookie (sessionid/sid_tt)；2) 页面不在登录页且渲染出创作者后台元素。"""
     if page.is_closed():
         return False, ""
 
@@ -103,7 +90,6 @@ async def _is_truly_logged_in(ctx: Any, page: Any) -> Tuple[bool, str]:
     if "/auth/" in cur_url or "login" in cur_url.split("?")[0] or "sso.toutiao.com" in cur_url:
         return False, ""
 
-    # 1. 校验核心通行证 Cookie（未扫码访客仅有 ttwid，绝不会有 sessionid / sid_tt）
     try:
         cookies = await ctx.cookies(["https://mp.toutiao.com", "https://www.toutiao.com"])
     except Exception:
@@ -116,7 +102,6 @@ async def _is_truly_logged_in(ctx: Any, page: Any) -> Tuple[bool, str]:
     if not has_auth_cookie:
         return False, ""
 
-    # 2. 校验页面真实 DOM 元素（排除未登录的 /profile_v4/ 宣传落地页）
     try:
         dom_check = await page.evaluate(
             """() => {
@@ -167,14 +152,34 @@ def build_section_html_fragment(section: Dict[str, Any]) -> str:
     return "".join(parts)
 
 
-async def _launch_toutiao_context(playwright_instance: Any, account_id: str, settings: Dict[str, Any]):
+async def _launch_toutiao_context(
+    playwright_instance: Any,
+    account_id: str,
+    settings: Dict[str, Any],
+    log_fn: Optional[Callable[[str], None]] = None,
+):
     profile_dir = get_profile_dir(account_id)
-    preferred_channel = settings.get("browser_channel", "auto")
+    acc_cfg = settings.get("accounts", {}).get(account_id, {})
+    fp = acc_cfg.get("fingerprint") or generate_account_fingerprint(account_id, 0)
+
+    viewport = fp.get("viewport") or {"width": 1440, "height": 900}
+    user_agent = fp.get("user_agent") or (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.6778.86 Safari/537.36"
+    )
+    fp_channel = fp.get("preferred_channel")
+    global_channel = settings.get("browser_channel", "auto")
+
+    if log_fn:
+        log_fn(
+            f"已加载账号专属固化环境指纹 [#{fp.get('fp_id', 'ISO')} · {fp.get('label', '独立视口')}]"
+        )
 
     launch_kwargs: Dict[str, Any] = {
         "user_data_dir": str(profile_dir),
         "headless": False,
-        "viewport": {"width": 1400, "height": 880},
+        "viewport": {"width": int(viewport["width"]), "height": int(viewport["height"])},
+        "user_agent": user_agent,
         "locale": "zh-CN",
         "timezone_id": "Asia/Shanghai",
         "env": _clean_env_for_domestic_toutiao(),
@@ -183,14 +188,22 @@ async def _launch_toutiao_context(playwright_instance: Any, account_id: str, set
             "--no-default-browser-check",
             "--disable-infobars",
             "--proxy-server=direct://",
+            # 防止 WebRTC 暴露局域网网卡特征造成多账号本地关联
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+            "--enforce-webrtc-ip-permission-check",
         ],
     }
 
     channels_to_try: List[Optional[str]] = []
-    if preferred_channel in ("msedge", "chrome"):
-        channels_to_try.append(preferred_channel)
-    channels_to_try.extend(["msedge", "chrome", None])
+    if global_channel in ("msedge", "chrome"):
+        channels_to_try.append(global_channel)
+    elif fp_channel in ("msedge", "chrome"):
+        channels_to_try.append(fp_channel)
+    for fallback_ch in ("msedge", "chrome", None):
+        if fallback_ch not in channels_to_try:
+            channels_to_try.append(fallback_ch)
 
+    init_js = build_fingerprint_init_script(fp)
     last_err: Optional[Exception] = None
     for ch in channels_to_try:
         try_kwargs = dict(launch_kwargs)
@@ -198,7 +211,7 @@ async def _launch_toutiao_context(playwright_instance: Any, account_id: str, set
             try_kwargs["channel"] = ch
         try:
             ctx = await playwright_instance.chromium.launch_persistent_context(**try_kwargs)
-            await ctx.add_init_script(STEALTH_INIT_SCRIPT)
+            await ctx.add_init_script(init_js)
             return ctx
         except Exception as exc:
             last_err = exc
@@ -221,10 +234,10 @@ async def open_account_login_browser(
             log_fn(msg)
 
     account_name = settings.get("accounts", {}).get(account_id, {}).get("name", account_id)
-    log(f"正在打开【{account_name}】独立浏览器环境，请在弹出的窗口中用今日头条/抖音 App 扫码登录...")
+    log(f"正在打开【{account_name}】独立指纹浏览器环境，请在弹出的窗口中用今日头条/抖音 App 扫码登录...")
 
     async with async_playwright() as p:
-        ctx = await _launch_toutiao_context(p, account_id, settings)
+        ctx = await _launch_toutiao_context(p, account_id, settings, log_fn=log)
         try:
             page = ctx.pages[0] if ctx.pages else await ctx.new_page()
             await page.goto(TOUTIAO_LOGIN_URL, wait_until="domcontentloaded", timeout=45000)
@@ -247,7 +260,7 @@ async def open_account_login_browser(
                         logged_in = True
                         _save_verified_session(account_id, detected_user)
                         user_tip = f"（昵称：{detected_user}）" if detected_user else ""
-                        log(f"真实登录校验通过{user_tip}！【{account_name}】专属 Cookie 已持久化保存，4 秒后自动收起窗口...")
+                        log(f"真实登录校验通过{user_tip}！【{account_name}】专属 Cookie 与独立指纹已绑定保存，4 秒后自动收起窗口...")
                         await asyncio.sleep(4.0)
                         break
                 else:
@@ -285,7 +298,7 @@ async def _dismiss_popups(page: Any) -> None:
             loc = page.locator(sel).first
             if await loc.is_visible(timeout=400):
                 await loc.click(timeout=1000)
-                await asyncio.sleep(0.3)
+                await asyncio.sleep(0.35)
         except Exception:
             continue
 
@@ -304,8 +317,10 @@ async def _fill_article_title(page: Any, title: str) -> bool:
             loc = page.locator(sel).first
             if await loc.is_visible(timeout=1500):
                 await loc.click()
+                await asyncio.sleep(random.uniform(0.25, 0.55))
                 await loc.fill("")
-                await loc.fill(title[:30])
+                # 拟人化逐字输入标题（模拟真实创作者敲字微间隔）
+                await loc.type(title[:30], delay=random.randint(35, 75))
                 await page.evaluate(
                     """(selector) => {
                         const el = document.querySelector(selector);
@@ -316,7 +331,7 @@ async def _fill_article_title(page: Any, title: str) -> bool:
                     }""",
                     sel,
                 )
-                await asyncio.sleep(0.4)
+                await asyncio.sleep(random.uniform(0.5, 0.9))
                 return True
         except Exception:
             continue
@@ -404,7 +419,7 @@ async def _paste_image_into_prosemirror(page: Any, editor_selector: str, image_p
         },
     )
     if pasted:
-        await asyncio.sleep(2.5)
+        await asyncio.sleep(random.uniform(2.3, 3.2))
         await page.keyboard.press("End")
         await page.keyboard.press("Enter")
     return pasted
@@ -417,8 +432,11 @@ async def _configure_cover_and_options(
     ai_declaration: bool,
     log: Callable[[str], None],
 ) -> None:
-    await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-    await asyncio.sleep(1.0)
+    # 拟人分段平滑滚屏到底部设置区
+    await page.evaluate("window.scrollBy({ top: 450, behavior: 'smooth' })")
+    await asyncio.sleep(random.uniform(0.5, 0.9))
+    await page.evaluate("window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' })")
+    await asyncio.sleep(random.uniform(0.9, 1.4))
 
     desired_label = "三图" if (cover_style == "triple" and len(cover_files) >= 3) else "单图"
     for label_txt in ([desired_label, "单标题", "展示封面"] if desired_label == "单图" else ["三图"]):
@@ -426,7 +444,7 @@ async def _configure_cover_and_options(
             radio = page.locator(f"label:has-text('{label_txt}'), span:has-text('{label_txt}')").first
             if await radio.is_visible(timeout=1000):
                 await radio.click(timeout=1500)
-                await asyncio.sleep(0.6)
+                await asyncio.sleep(random.uniform(0.5, 0.9))
                 log(f"已切换封面展示样式为：{label_txt}")
                 break
         except Exception:
@@ -442,7 +460,7 @@ async def _configure_cover_and_options(
                 target_count = min(count, 3 if desired_label == "三图" else 1, len(cover_files))
                 for i in range(target_count):
                     await cover_inputs.nth(i).set_input_files(str(cover_files[i]))
-                    await asyncio.sleep(1.8)
+                    await asyncio.sleep(random.uniform(1.6, 2.3))
                 log(f"已上传 {target_count} 张封面图")
         except Exception:
             log("封面区已关联正文插图（若需调整可在保留窗口手动点选）")
@@ -482,15 +500,27 @@ async def deliver_to_toutiao(
             log_fn(msg)
 
     account_name = settings.get("accounts", {}).get(account_id, {}).get("name", account_id)
-    log(f"正在启动【{account_name}】专属隔离浏览器环境...")
+
+    # 跨账号高频连续操作软提醒与自动拟人延迟
+    now_ts = time.time()
+    prev_acc = _LAST_DELIVER_RECORD.get("account_id", "")
+    prev_ts = float(_LAST_DELIVER_RECORD.get("timestamp", 0.0))
+    if prev_acc and prev_acc != account_id and (now_ts - prev_ts) < 300:
+        mins_ago = max(1, int((now_ts - prev_ts) // 60))
+        log(
+            f"防关联提示：距离上一账号投递仅间隔约 {mins_ago} 分钟，已自动加入随机停顿缓冲（多号正式发布建议间隔 10 分钟以上或先存草稿错峰点发）。"
+        )
+        await asyncio.sleep(random.uniform(2.0, 4.0))
+
+    log(f"正在启动【{account_name}】独立指纹隔离环境...")
 
     async with async_playwright() as p:
-        ctx = await _launch_toutiao_context(p, account_id, settings)
+        ctx = await _launch_toutiao_context(p, account_id, settings, log_fn=log)
         try:
             page = ctx.pages[0] if ctx.pages else await ctx.new_page()
             log("正在打开今日头条图文发布后台 (mp.toutiao.com)...")
             await page.goto(TOUTIAO_PUBLISH_URL, wait_until="domcontentloaded", timeout=50000)
-            await asyncio.sleep(3.0)
+            await asyncio.sleep(random.uniform(2.6, 3.6))
 
             ok, uname = await _is_truly_logged_in(ctx, page)
             if not ok:
@@ -520,7 +550,7 @@ async def deliver_to_toutiao(
             await _dismiss_popups(page)
 
             title = article.get("title", "").strip()
-            log(f"正在填入头条标题：《{title}》")
+            log(f"正在拟人输入头条标题：《{title}》")
             title_ok = await _fill_article_title(page, title)
             if not title_ok:
                 log("提示：未匹配到标准标题框选择器，将在保留窗口中供你核对标题。")
@@ -535,7 +565,7 @@ async def deliver_to_toutiao(
             await page.locator(editor_selector).first.click()
             await page.keyboard.press("Control+A")
             await page.keyboard.press("Backspace")
-            await asyncio.sleep(0.4)
+            await asyncio.sleep(random.uniform(0.4, 0.7))
 
             cover_candidates: List[Path] = []
             if article.get("cover_local_path"):
@@ -549,14 +579,15 @@ async def deliver_to_toutiao(
                 if html_frag:
                     log(f"正在写入正文第 {idx + 1}/{len(sections)} 小节...")
                     await _paste_html_into_prosemirror(page, editor_selector, html_frag)
-                    await asyncio.sleep(0.6)
+                    await asyncio.sleep(random.uniform(0.65, 1.25))
 
                 if sec.get("need_image") and sec.get("image_local_path"):
                     img_path = Path(sec["image_local_path"])
+                    if img_path.exists() and not sec.get("is_table_image"):
+                        cover_candidates.append(img_path)
                     if img_path.exists():
                         log(f"正在向正文插入第 {idx + 1} 小节配图并上传至头条图床...")
                         await _paste_image_into_prosemirror(page, editor_selector, img_path)
-                        cover_candidates.append(img_path)
 
             unique_covers: List[Path] = []
             seen_paths = set()
@@ -582,7 +613,7 @@ async def deliver_to_toutiao(
                         btn = page.locator(f"button:has-text('{btn_txt}')").last
                         if await btn.is_visible(timeout=2000):
                             await btn.click()
-                            await asyncio.sleep(2.5)
+                            await asyncio.sleep(random.uniform(2.4, 3.2))
                             break
                     except Exception:
                         continue
@@ -617,8 +648,11 @@ async def deliver_to_toutiao(
                 await asyncio.sleep(2.0)
                 log(f"图文与配图已存入【{account_name}】草稿箱！")
 
+            _LAST_DELIVER_RECORD["account_id"] = account_id
+            _LAST_DELIVER_RECORD["timestamp"] = time.time()
+
             if keep_browser_open:
-                log("已为你保留浏览器窗口 25 秒（方便你现场预览排版或微调；也可随时手动关闭窗口）...")
+                log("已为你保留浏览器窗口 25 秒（方便你现场预览排版或选择定时发布；也可随时手动关闭窗口）...")
                 for _ in range(25):
                     if page.is_closed():
                         break

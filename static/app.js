@@ -1,8 +1,8 @@
 const state = {
   selectedAccount: "account_1",
   settings: null,
-  sessions: { account_1: false, account_2: false },
-  sessionDetails: { account_1: {}, account_2: {} },
+  sessions: {},
+  sessionDetails: {},
   currentUploadToken: "",
   currentEmbeddedImages: 0,
   currentTableCount: 0,
@@ -14,6 +14,14 @@ const state = {
 
 function $(id) {
   return document.getElementById(id);
+}
+
+function escapeHtml(str) {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
 }
 
 function appendLocalLog(text) {
@@ -35,14 +43,22 @@ async function pollLogs() {
   } catch (_) {}
 }
 
+function applyServerState(data) {
+  state.settings = data.settings;
+  state.sessions = data.account_sessions || {};
+  state.sessionDetails = data.account_session_details || {};
+  const accIds = Object.keys(state.settings?.accounts || {});
+  if (accIds.length > 0 && !state.settings.accounts[state.selectedAccount]) {
+    state.selectedAccount = accIds[0];
+  }
+  renderAccountsUI();
+  syncSettingsForm();
+}
+
 async function fetchInitialState() {
   const res = await fetch("/api/state");
   const data = await res.json();
-  state.settings = data.settings;
-  state.sessions = data.account_sessions;
-  state.sessionDetails = data.account_session_details || { account_1: {}, account_2: {} };
-  renderAccountsUI();
-  syncSettingsForm();
+  applyServerState(data);
 }
 
 function getSelectedAccountObj() {
@@ -63,7 +79,7 @@ function updatePrimaryActionButtonLabel() {
   $("apiOnlyOptions").classList.toggle("hidden", isDirect);
   if (isDirect) {
     $("btnStartRewrite").textContent = state.currentEmbeddedImages > 0
-      ? `免 API 提取图文（含文档内 ${state.currentEmbeddedImages} 张原图）`
+      ? `免 API 提取图文（含原图 ${state.currentEmbeddedImages} 张）`
       : "免 API 提取图文并进入预览";
   } else {
     $("btnStartRewrite").textContent = `调 API 按【${curName}】风格改写`;
@@ -75,31 +91,135 @@ function updatePrimaryActionButtonLabel() {
 
 function renderAccountsUI() {
   if (!state.settings) return;
-  ["account_1", "account_2"].forEach((accId) => {
-    const acc = state.settings.accounts[accId];
-    $("name_" + accId).textContent = acc.name;
-    $("niche_" + accId).textContent = acc.niche;
-    $("persona_" + accId).textContent = acc.persona_prompt;
+  const grid = $("accountsGrid");
+  grid.innerHTML = "";
+  const accountsMap = state.settings.accounts || {};
+  const accEntries = Object.entries(accountsMap);
+  const canDelete = accEntries.length > 1;
 
-    const badge = $("badge_" + accId);
-    if (state.sessions[accId]) {
-      const uname = state.sessionDetails?.[accId]?.username;
-      badge.textContent = uname ? `已登录：${uname}` : "已保存登录态";
-      badge.className = "session-badge ok";
-    } else {
-      badge.textContent = "首次需扫码";
-      badge.className = "session-badge pending";
-    }
+  accEntries.forEach(([accId, acc]) => {
+    const isActive = state.selectedAccount === accId;
+    const isLogged = Boolean(state.sessions[accId]);
+    const uname = state.sessionDetails?.[accId]?.username;
+    const badgeText = isLogged ? (uname ? `已登录：${uname}` : "已保存登录态") : "首次需扫码";
+    const badgeCls = isLogged ? "session-badge ok" : "session-badge pending";
 
-    const card = $("card_" + accId);
-    card.classList.toggle("active", state.selectedAccount === accId);
+    const fp = acc.fingerprint || {};
+    const fpText = fp.fp_id ? `独立指纹 #${fp.fp_id} · ${fp.label || ""}` : "独立环境隔离";
+
+    const card = document.createElement("div");
+    card.className = `account-card${isActive ? " active" : ""}`;
+    card.innerHTML = `
+      <div class="account-card-top">
+        <div>
+          <div class="account-radio-row">
+            <span class="radio-dot"></span>
+            <h3>${escapeHtml(acc.name)}</h3>
+          </div>
+          <p class="account-niche">${escapeHtml(acc.niche)}</p>
+        </div>
+        <span class="${badgeCls}">${escapeHtml(badgeText)}</span>
+      </div>
+      <div class="fp-pill" title="该账号专属固化的浏览器视口、UA、WebGL显卡与Canvas哈希指纹">🛡️ ${escapeHtml(fpText)}</div>
+      <p class="account-persona">${escapeHtml(acc.persona_prompt)}</p>
+      <div class="account-actions">
+        <button type="button" class="btn btn-sm btn-secondary" data-login="${escapeHtml(accId)}">扫码登录 / 更新</button>
+        <button type="button" class="btn btn-sm btn-ghost" data-edit-account="${escapeHtml(accId)}">编辑人设与署名</button>
+        ${canDelete ? `<button type="button" class="btn btn-sm btn-danger-ghost" data-delete-account="${escapeHtml(accId)}">删除</button>` : ""}
+      </div>
+    `;
+
+    card.addEventListener("click", (e) => {
+      if (e.target.closest("button")) return;
+      state.selectedAccount = accId;
+      renderAccountsUI();
+    });
+
+    grid.appendChild(card);
+  });
+
+  // Bind card buttons dynamically
+  grid.querySelectorAll("[data-login]").forEach((btn) => {
+    btn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const accId = btn.getAttribute("data-login");
+      btn.disabled = true;
+      const origText = btn.textContent;
+      btn.textContent = "等待浏览器扫码...";
+      try {
+        const res = await fetch(`/api/accounts/${accId}/login`, { method: "POST" });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "登录窗口启动失败");
+        state.sessions[accId] = Boolean(data.logged_in);
+        state.sessionDetails[accId] = { logged_in: Boolean(data.logged_in), username: data.username || "" };
+        renderAccountsUI();
+      } catch (err) {
+        alert("启动扫码登录失败：" + err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = origText;
+      }
+    });
+  });
+
+  grid.querySelectorAll("[data-edit-account]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      openEditAccountModal(btn.getAttribute("data-edit-account"));
+    });
+  });
+
+  grid.querySelectorAll("[data-delete-account]").forEach((btn) => {
+    btn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const accId = btn.getAttribute("data-delete-account");
+      const accName = state.settings.accounts[accId]?.name || accId;
+      if (!confirm(`确定要从面板移除【${accName}】吗？`)) return;
+      try {
+        const res = await fetch(`/api/accounts/${accId}`, { method: "DELETE" });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "删除失败");
+        applyServerState(data);
+      } catch (err) {
+        alert(err.message);
+      }
+    });
   });
 
   const curName = getSelectedAccountName();
-  $("selectedAccountBanner").textContent = `当前投递目标：${curName}`;
+  $("selectedAccountBanner").textContent = `当前投递目标：${curName}（共 ${accEntries.length} 个号）`;
   $("btnSaveDraft").textContent = `存入【${curName}】草稿箱预览（默认推荐）`;
   $("btnDirectPublish").textContent = `一键正式发布至【${curName}】`;
   updatePrimaryActionButtonLabel();
+}
+
+function openEditAccountModal(accId) {
+  const acc = state.settings.accounts[accId];
+  if (!acc) return;
+  $("editAccountMode").value = "edit";
+  $("accountModalTitle").textContent = `编辑【${acc.name}】定位、署名与指纹`;
+  $("editAccountId").value = accId;
+  $("editAccountName").value = acc.name || "";
+  $("editAccountWatermark").value = acc.watermark || "";
+  $("editAccountNiche").value = acc.niche || "";
+  $("editAccountPersona").value = acc.persona_prompt || "";
+  $("fingerprintInfoBox").classList.remove("hidden");
+  const fp = acc.fingerprint || {};
+  $("editAccountFpLabel").textContent = fp.fp_id ? `#${fp.fp_id} · ${fp.label}` : "默认隔离";
+  $("accountModal").classList.remove("hidden");
+}
+
+function openCreateAccountModal() {
+  const count = Object.keys(state.settings?.accounts || {}).length + 1;
+  $("editAccountMode").value = "create";
+  $("accountModalTitle").textContent = `新增第 ${count} 个今日头条号（自动分配独立指纹与目录）`;
+  $("editAccountId").value = "";
+  $("editAccountName").value = `头条 ${count} 号`;
+  $("editAccountWatermark").value = "";
+  $("editAccountNiche").value = "";
+  $("editAccountPersona").value = "语言精炼有洞察力，多用短段落与具体案例支撑观点，贴合今日头条手机端读者阅读习惯。";
+  $("fingerprintInfoBox").classList.add("hidden");
+  $("accountModal").classList.remove("hidden");
 }
 
 function syncSettingsForm() {
@@ -137,76 +257,77 @@ function buildGeminiWebPrompt() {
     `1. 第一行给出一句 18-28 字的今日头条高点击率主标题（用 # 开头）。`,
     `2. 开篇前 150 字直接抛反常识结论或核心数据留住读者，不要“摘要/引言/综述”等学术词。`,
     `3. 正文分 3-4 个小节，每节带 ## 小标题；每段控制在 80-130 字适合手机阅读，关键数字可适度 **加粗**。`,
-    `4. 彻底删掉所有参考链接网址和 [1] 角标；若原报告有核心配图或图表请保留在对应小节位置，方便我另存为 HTML 网页或导出文档直接发布。`
+    `4. 彻底删掉所有参考链接网址和 [1] 角标；若原报告有核心配图或数据对比表请保留在对应小节位置，方便我另存为 HTML 网页或导出文档直接发布。`
   ].join("\n");
 }
 
-function bindAccountEvents() {
-  ["account_1", "account_2"].forEach((accId) => {
-    $("card_" + accId).addEventListener("click", (e) => {
-      if (e.target.closest("button")) return;
-      state.selectedAccount = accId;
-      renderAccountsUI();
-    });
-  });
+function bindAccountModalEvents() {
+  $("btnAddAccount").addEventListener("click", openCreateAccountModal);
 
-  document.querySelectorAll("[data-login]").forEach((btn) => {
-    btn.addEventListener("click", async (e) => {
-      e.stopPropagation();
-      const accId = btn.getAttribute("data-login");
-      btn.disabled = true;
-      const origText = btn.textContent;
-      btn.textContent = "等待浏览器扫码...";
-      try {
-        const res = await fetch(`/api/accounts/${accId}/login`, { method: "POST" });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || "登录窗口启动失败");
-        state.sessions[accId] = Boolean(data.logged_in);
-        state.sessionDetails[accId] = { logged_in: Boolean(data.logged_in), username: data.username || "" };
-        renderAccountsUI();
-      } catch (err) {
-        alert("启动扫码登录失败：" + err.message);
-      } finally {
-        btn.disabled = false;
-        btn.textContent = origText;
-      }
-    });
-  });
-
-  document.querySelectorAll("[data-edit-account]").forEach((btn) => {
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const accId = btn.getAttribute("data-edit-account");
-      const acc = state.settings.accounts[accId];
-      $("editAccountId").value = accId;
-      $("editAccountName").value = acc.name;
-      if ($("editAccountWatermark")) $("editAccountWatermark").value = acc.watermark || "";
-      $("editAccountNiche").value = acc.niche;
-      $("editAccountPersona").value = acc.persona_prompt;
-      $("accountModal").classList.remove("hidden");
-    });
+  $("btnRegenFp").addEventListener("click", async () => {
+    const accId = $("editAccountId").value;
+    if (!accId) return;
+    if (!confirm("提示：如果该槽位已经扫码登录过某个头条号，建议保持指纹恒定不要频繁更换。\n确定要为该槽位更换一套新的硬件指纹吗？")) {
+      return;
+    }
+    const res = await fetch(`/api/accounts/${accId}/regenerate-fingerprint`, { method: "POST" });
+    const data = await res.json();
+    if (!res.ok) {
+      alert(data.detail || "更换指纹失败");
+      return;
+    }
+    applyServerState(data);
+    const fp = data.fingerprint || {};
+    $("editAccountFpLabel").textContent = `#${fp.fp_id} · ${fp.label}`;
   });
 
   $("btnSaveAccountModal").addEventListener("click", async () => {
-    const accId = $("editAccountId").value;
-    const payload = {
-      accounts: {
-        [accId]: {
-          name: $("editAccountName").value.trim() || "头条账号",
-          watermark: $("editAccountWatermark") ? $("editAccountWatermark").value.trim() : "",
-          niche: $("editAccountNiche").value.trim() || "综合赛道",
-          persona_prompt: $("editAccountPersona").value.trim(),
+    const mode = $("editAccountMode").value;
+    const nameVal = $("editAccountName").value.trim() || "头条账号";
+    const wmVal = $("editAccountWatermark").value.trim();
+    const nicheVal = $("editAccountNiche").value.trim() || "综合垂直赛道";
+    const personaVal = $("editAccountPersona").value.trim();
+
+    if (mode === "create") {
+      const res = await fetch("/api/accounts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: nameVal,
+          watermark: wmVal,
+          niche: nicheVal,
+          persona_prompt: personaVal,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        alert(data.detail || "新增账号失败");
+        return;
+      }
+      if (data.created?.id) {
+        state.selectedAccount = data.created.id;
+      }
+      applyServerState(data);
+    } else {
+      const accId = $("editAccountId").value;
+      const payload = {
+        accounts: {
+          [accId]: {
+            name: nameVal,
+            watermark: wmVal,
+            niche: nicheVal,
+            persona_prompt: personaVal,
+          },
         },
-      },
-    };
-    const res = await fetch("/api/settings", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json();
-    state.settings = data.settings;
-    renderAccountsUI();
+      };
+      const res = await fetch("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      applyServerState(data);
+    }
     $("accountModal").classList.add("hidden");
   });
 }
@@ -301,6 +422,7 @@ function bindDocumentInputEvents() {
     if (state.currentUploadToken && (curLen === 0 || ((!rawInput.value.includes("内嵌图片") && !rawInput.value.includes("远程配图")) && Math.abs(curLen - state.lastUploadedLength) > 150))) {
       state.currentUploadToken = "";
       state.currentEmbeddedImages = 0;
+      state.currentTableCount = 0;
       $("fileParsedInfo").classList.add("hidden");
       updatePrimaryActionButtonLabel();
     }
@@ -337,6 +459,7 @@ async function handleFileUploadList(fileItems) {
   fileItems.forEach((item) => {
     fd.append("files", item.file, item.relName);
   });
+
   try {
     const res = await fetch("/api/parse-file", { method: "POST", body: fd });
     const data = await res.json();
@@ -398,7 +521,7 @@ function renderArticlePreview(article) {
   const curName = getSelectedAccountName();
   const metaTips = [];
   if (article.extracted_doc_images > 0) metaTips.push(`原图 ${article.extracted_doc_images} 张`);
-  if (article.rendered_table_images > 0) metaTips.push(`高清表格图 ${article.rendered_table_images} 张`);
+  if (article.rendered_table_images > 0) metaTips.push(`署名表格图 ${article.rendered_table_images} 张`);
   const docImgTip = metaTips.length > 0 ? ` · 已挂载 ${metaTips.join(" + ")}` : "";
   $("rewriteStatsMeta").textContent = `目标账号：${curName} · 正文约 ${article.word_count || 0} 字${docImgTip}`;
 
@@ -437,9 +560,9 @@ function renderArticlePreview(article) {
             <img src="${sec.image_url}" id="secImg_${idx}" alt="正文配图" />
           </div>
           <div class="cover-controls">
-            <strong>${sec.is_table_image ? `📊 第 ${idx + 1} 节 · 数据表格高清图` : `第 ${idx + 1} 节配图（${sec.image_caption_zh || "正文插图"}）`}</strong>
-            <p class="muted-small ${sec.is_table_image ? "" : "hidden"}">已由原报告表格自动渲染为高清财经卡片，手机端阅读清晰不乱码。</p>
-            <textarea class="section-prompt-input ${sec.is_table_image ? "hidden" : ""}" rows="2">${sec.image_prompt_en || ""}</textarea>
+            <strong>${sec.is_table_image ? `📊 第 ${idx + 1} 节 · 专属署名数据表格图` : `第 ${idx + 1} 节配图（${escapeHtml(sec.image_caption_zh || "正文插图")}）`}</strong>
+            <p class="muted-small ${sec.is_table_image ? "" : "hidden"}">已自动印上【${escapeHtml(curName)}】专属署名角标与防裁切轻水印。</p>
+            <textarea class="section-prompt-input ${sec.is_table_image ? "hidden" : ""}" rows="2">${escapeHtml(sec.image_prompt_en || "")}</textarea>
             <div class="img-btn-row">
               <button type="button" class="btn btn-sm btn-secondary ${sec.is_table_image ? "hidden" : ""}" data-redraw-sec="${idx}">免 Key AI 重绘</button>
               <label class="btn btn-sm btn-outline file-btn-label">
@@ -464,9 +587,9 @@ function renderArticlePreview(article) {
     div.innerHTML = `
       <div class="section-item-header">
         <span class="section-num">第 ${idx + 1} 节</span>
-        <input type="text" class="section-heading-input" value="${(sec.heading || "").replace(/"/g, "&quot;")}" placeholder="小标题（首段导语可留空）" />
+        <input type="text" class="section-heading-input" value="${escapeHtml(sec.heading || "")}" placeholder="小标题（首段导语可留空）" />
       </div>
-      <textarea class="section-body-textarea" rows="5">${joinedParas}</textarea>
+      <textarea class="section-body-textarea" rows="5">${escapeHtml(joinedParas)}</textarea>
       ${imgHtml}
     `;
     container.appendChild(div);
@@ -522,6 +645,7 @@ function renderArticlePreview(article) {
         if (!res.ok) throw new Error(data.detail || "上传失败");
         state.currentArticle = collectEditedArticleFromDOM();
         state.currentArticle.sections[idx].need_image = true;
+        state.currentArticle.sections[idx].is_table_image = false;
         state.currentArticle.sections[idx].image_local_path = data.local_path;
         state.currentArticle.sections[idx].image_url = data.image_url;
         renderArticlePreview(state.currentArticle);
@@ -540,13 +664,13 @@ function bindRewriteAndDeliverEvents() {
   $("btnStartRewrite").addEventListener("click", async () => {
     const rawText = $("rawTextInput").value.trim();
     if (rawText.length < 20 && !state.currentUploadToken) {
-      alert("请先拖入 Gemini 导出的文档（如 .docx）或粘贴正文内容！");
+      alert("请先拖入 Gemini 另存为的网页/文档或粘贴正文内容！");
       return;
     }
 
     const btn = $("btnStartRewrite");
     btn.disabled = true;
-    btn.textContent = "正在提取图文结构与图片，请稍候...";
+    btn.textContent = "正在提取图文结构与专属表格图，请稍候...";
 
     try {
       const res = await fetch("/api/rewrite", {
@@ -637,7 +761,7 @@ function bindRewriteAndDeliverEvents() {
 
     const curName = getSelectedAccountName();
     if (mode === "publish") {
-      const ok = confirm(`确定要将《${edited.title}》直接正式发布到【${curName}】吗？\n（若想先检查排版，建议点左侧“存入草稿箱预览”）`);
+      const ok = confirm(`确定要将《${edited.title}》直接正式发布到【${curName}】吗？\n（多号同机运营建议优先“存入草稿箱预览”并在头条后台错峰定时发布）`);
       if (!ok) return;
     }
 
@@ -714,7 +838,7 @@ function bindModalEvents() {
       body: JSON.stringify(payload),
     });
     const data = await res.json();
-    state.settings = data.settings;
+    applyServerState(data);
     $("settingsModal").classList.add("hidden");
   });
 
@@ -749,7 +873,7 @@ function bindModalEvents() {
 }
 
 window.addEventListener("DOMContentLoaded", async () => {
-  bindAccountEvents();
+  bindAccountModalEvents();
   bindDocumentInputEvents();
   bindRewriteAndDeliverEvents();
   bindModalEvents();

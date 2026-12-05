@@ -1,3 +1,4 @@
+import re
 import asyncio
 import json
 import os
@@ -20,7 +21,17 @@ from pydantic import BaseModel
 import uvicorn
 
 from core.ai_rewriter import rewrite_research_for_account
-from core.config import DATA_DIR, JOBS_DIR, ensure_dirs, load_settings, save_settings
+from core.config import (
+    DATA_DIR,
+    JOBS_DIR,
+    add_new_account,
+    ensure_dirs,
+    load_settings,
+    regenerate_account_fingerprint,
+    remove_account,
+    save_settings,
+    validate_account_id,
+)
 from core.doc_parser import (
     clean_research_noise,
     parse_docx_direct_to_article,
@@ -46,7 +57,7 @@ UPLOADS_CACHE_DIR = DATA_DIR / "uploads_cache"
 
 HTML_EXTENSIONS = {".html", ".htm", ".mhtml", ".mht"}
 
-app = FastAPI(title="今日头条双号 Deep Research 投递工作台", version="1.3.0")
+app = FastAPI(title="今日头条多号防关联 Deep Research 投递工作台", version="2.0.0")
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 LIVE_LOGS: List[str] = []
@@ -99,30 +110,65 @@ async def serve_index() -> HTMLResponse:
     return HTMLResponse(index_file.read_text(encoding="utf-8"))
 
 
-@app.get("/api/state")
-async def get_state() -> Dict[str, Any]:
-    settings = load_settings()
-    acc_status = {acc_id: has_saved_session(acc_id) for acc_id in ("account_1", "account_2")}
+def _build_state_response(settings: Dict[str, Any]) -> Dict[str, Any]:
+    acc_ids = list(settings.get("accounts", {}).keys())
     return {
         "settings": settings,
-        "account_sessions": acc_status,
-        "account_session_details": {
-            acc_id: get_saved_session_info(acc_id) for acc_id in ("account_1", "account_2")
-        },
+        "account_sessions": {acc_id: has_saved_session(acc_id) for acc_id in acc_ids},
+        "account_session_details": {acc_id: get_saved_session_info(acc_id) for acc_id in acc_ids},
     }
+
+
+class CreateAccountRequest(BaseModel):
+    name: str = ""
+    niche: str = ""
+    persona_prompt: str = ""
+    watermark: str = ""
+
+
+@app.get("/api/state")
+async def get_state() -> Dict[str, Any]:
+    return _build_state_response(load_settings())
 
 
 @app.post("/api/settings")
 async def update_settings(payload: Dict[str, Any]) -> Dict[str, Any]:
     updated = save_settings(payload)
-    push_log("已保存全局配置与双账号赛道设置。")
-    return {
-        "settings": updated,
-        "account_sessions": {acc_id: has_saved_session(acc_id) for acc_id in ("account_1", "account_2")},
-        "account_session_details": {
-            acc_id: get_saved_session_info(acc_id) for acc_id in ("account_1", "account_2")
-        },
-    }
+    push_log("已保存全局与多账号配置。")
+    return _build_state_response(updated)
+
+
+@app.post("/api/accounts")
+async def api_create_account(req: CreateAccountRequest) -> Dict[str, Any]:
+    entry = add_new_account(
+        name=req.name,
+        niche=req.niche,
+        persona_prompt=req.persona_prompt,
+        watermark=req.watermark,
+    )
+    fp_label = entry.get("fingerprint", {}).get("label", "")
+    push_log(f"已新增【{entry['name']}】，自动分配独立浏览器指纹：{fp_label}")
+    return {"created": entry, **_build_state_response(load_settings())}
+
+
+@app.delete("/api/accounts/{account_id}")
+async def api_delete_account(account_id: str) -> Dict[str, Any]:
+    try:
+        updated = remove_account(account_id)
+        push_log(f"已移除账号配置：{account_id}")
+        return _build_state_response(updated)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/accounts/{account_id}/regenerate-fingerprint")
+async def api_regen_fingerprint(account_id: str) -> Dict[str, Any]:
+    try:
+        new_fp = regenerate_account_fingerprint(account_id)
+        push_log(f"已为账号 {account_id} 重新生成独立硬件指纹 [#{new_fp['fp_id']} · {new_fp['label']}]")
+        return {"fingerprint": new_fp, **_build_state_response(load_settings())}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.get("/api/logs")
@@ -223,9 +269,9 @@ async def api_parse_file(
 
 @app.post("/api/accounts/{account_id}/login")
 async def api_account_login(account_id: str) -> Dict[str, Any]:
-    if account_id not in ("account_1", "account_2"):
-        raise HTTPException(status_code=400, detail="无效账号标识")
     settings = load_settings()
+    if account_id not in settings.get("accounts", {}):
+        raise HTTPException(status_code=400, detail="未找到该账号配置")
     try:
         return await open_account_login_browser(account_id, settings, log_fn=push_log)
     except Exception as exc:
@@ -284,7 +330,7 @@ def _resolve_account_watermark(account_id: str, account: Dict[str, Any]) -> str:
         return custom_wm
     acc_name = (account.get("name") or "").strip()
     sess_uname = (get_saved_session_info(account_id).get("username") or "").strip()
-    if acc_name and acc_name not in ("头条 1 号", "头条 2 号"):
+    if acc_name and not re.match(r"^头条\s*\d+\s*号$", acc_name):
         return acc_name
     if sess_uname:
         return sess_uname
@@ -532,8 +578,8 @@ async def api_upload_custom_image(
 @app.post("/api/deliver")
 async def api_deliver(req: DeliverRequest) -> Dict[str, Any]:
     settings = load_settings()
-    if req.account_id not in ("account_1", "account_2"):
-        raise HTTPException(status_code=400, detail="无效账号标识")
+    if req.account_id not in settings.get("accounts", {}):
+        raise HTTPException(status_code=400, detail="未找到该账号配置")
 
     safe_job = Path(req.job_id).name
     job_dir = JOBS_DIR / safe_job

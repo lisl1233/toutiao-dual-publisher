@@ -744,3 +744,37 @@ textarea {
 .add-inline-img-row {
   margin-top: 10px;
 }
+
+.fp-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: #334155;
+  background: #e2e8f0;
+  padding: 2px 8px;
+  border-radius: 6px;
+  width: fit-content;
+  font-family: Consolas, "Microsoft YaHei", sans-serif;
+}
+
+.fp-info-box {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.btn-danger-ghost {
+  background: transparent;
+  color: #dc2626;
+  margin-left: auto;
+}
+
+.btn-danger-ghost:hover:not(:disabled) {
+  background: #fee2e2;
+}
