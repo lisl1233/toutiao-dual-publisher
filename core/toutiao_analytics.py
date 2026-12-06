@@ -9,8 +9,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from core.config import DATA_DIR
 from core.toutiao_publisher import (
     _is_truly_logged_in,
-    _launch_toutiao_context,
     _save_verified_session,
+    acquire_account_browser_context,
 )
 
 ANALYTICS_FILE = DATA_DIR / "analytics.json"
@@ -287,10 +287,8 @@ async def fetch_account_analytics(
     recent_articles: List[Dict[str, Any]] = []
     detected_username = ""
 
-    async with async_playwright() as p:
-        ctx = await _launch_toutiao_context(p, account_id, settings, log_fn=log)
-        try:
-            page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+    async with acquire_account_browser_context(account_id, settings, log_fn=log, close_temp_page=True) as (ctx, page, _):
+        if True:
 
             async def handle_response(resp: Any) -> None:
                 try:
@@ -345,11 +343,7 @@ async def fetch_account_analytics(
             if isinstance(arts, list):
                 recent_articles = arts
 
-        finally:
-            try:
-                await ctx.close()
-            except Exception:
-                pass
+
 
     xhr_metrics = _extract_from_xhr_payloads(xhr_json_list)
 

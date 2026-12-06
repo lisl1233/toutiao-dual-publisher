@@ -3,6 +3,7 @@ const state = {
   settings: null,
   sessions: {},
   sessionDetails: {},
+  openHomeAccounts: [],
   analytics: {},
   expandedAnalyticsAcc: null,
   currentUploadToken: "",
@@ -50,6 +51,7 @@ function applyServerState(data) {
   state.sessions = data.account_sessions || {};
   state.sessionDetails = data.account_session_details || {};
   if (data.analytics) state.analytics = data.analytics;
+  state.openHomeAccounts = data.open_home_accounts || [];
   const accIds = Object.keys(state.settings?.accounts || {});
   if (accIds.length > 0 && !state.settings.accounts[state.selectedAccount]) {
     state.selectedAccount = accIds[0];
@@ -165,6 +167,7 @@ function renderAnalyticsDashboard() {
         <div class="img-btn-row">
           <span class="muted-small">${escapeHtml(updatedStr)}</span>
           <button type="button" class="btn btn-sm btn-secondary" data-sync-acc="${escapeHtml(accId)}">同步</button>
+          <button type="button" class="btn btn-sm btn-outline" data-table-home="${escapeHtml(accId)}">主页</button>
           ${artCount > 0 ? `<button type="button" class="btn btn-sm btn-ghost" data-view-arts="${escapeHtml(accId)}">文章(${artCount})</button>` : ""}
         </div>
       </td>
@@ -180,6 +183,10 @@ function renderAnalyticsDashboard() {
   $("kpiSubRecentIncome").textContent = `近期/本月收益合计：${formatMoney(sumIncRecent)}`;
   $("kpiCumulativeIncome").textContent = formatMoney(sumIncCum);
   $("kpiSubWithdrawable").textContent = `可提现余额合计：${formatMoney(sumWithdraw)}`;
+
+  tbody.querySelectorAll("[data-table-home]").forEach((btn) => {
+    btn.addEventListener("click", () => openAccountHomeWindow(btn.getAttribute("data-table-home"), btn));
+  });
 
   tbody.querySelectorAll("[data-sync-acc]").forEach((btn) => {
     btn.addEventListener("click", () => syncSingleAccountAnalytics(btn.getAttribute("data-sync-acc"), btn));
@@ -288,6 +295,29 @@ function bindAnalyticsEvents() {
   }
 }
 
+
+async function openAccountHomeWindow(accId, btnEl) {
+  const orig = btnEl ? btnEl.innerHTML : "";
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = "正在唤起后台...";
+  }
+  try {
+    const res = await fetch(`/api/accounts/${accId}/open-home`, { method: "POST" });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "打开账号主页失败");
+    applyServerState(data);
+  } catch (err) {
+    alert("打开账号主页失败：" + err.message);
+  } finally {
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.innerHTML = orig;
+      renderAccountsUI();
+    }
+  }
+}
+
 function renderAccountsUI() {
   if (!state.settings) return;
   const grid = $("accountsGrid");
@@ -322,8 +352,11 @@ function renderAccountsUI() {
       <div class="fp-pill" title="该账号专属固化的浏览器视口、UA、WebGL显卡与Canvas哈希指纹">🛡️ ${escapeHtml(fpText)}</div>
       <p class="account-persona">${escapeHtml(acc.persona_prompt)}</p>
       <div class="account-actions">
-        <button type="button" class="btn btn-sm btn-secondary" data-login="${escapeHtml(accId)}">扫码登录 / 更新</button>
-        <button type="button" class="btn btn-sm btn-ghost" data-edit-account="${escapeHtml(accId)}">编辑人设与署名</button>
+        <button type="button" class="btn btn-sm btn-accent-soft" data-open-home="${escapeHtml(accId)}" title="常驻打开该账号的创作者后台主页（办作者认证、改资料、提现、回评论），手动点右上角关闭前不会自动退出">
+          ${state.openHomeAccounts.includes(accId) ? '<span class="open-win-dot"></span>主页开启中(置顶)' : '🏠 打开账号主页'}
+        </button>
+        <button type="button" class="btn btn-sm btn-secondary" data-login="${escapeHtml(accId)}">扫码登录</button>
+        <button type="button" class="btn btn-sm btn-ghost" data-edit-account="${escapeHtml(accId)}">编辑人设</button>
         ${canDelete ? `<button type="button" class="btn btn-sm btn-danger-ghost" data-delete-account="${escapeHtml(accId)}">删除</button>` : ""}
       </div>
     `;
@@ -338,6 +371,12 @@ function renderAccountsUI() {
   });
 
   // Bind card buttons dynamically
+  grid.querySelectorAll("[data-open-home]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      openAccountHomeWindow(btn.getAttribute("data-open-home"), btn);
+    });
+  });
   grid.querySelectorAll("[data-login]").forEach((btn) => {
     btn.addEventListener("click", async (e) => {
       e.stopPropagation();

@@ -911,3 +911,20 @@ textarea {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+.btn-accent-soft {
+  background: var(--accent-blue-soft);
+  color: var(--accent-blue);
+  border: 1px solid #bfdbfe;
+}
+.btn-accent-soft:hover:not(:disabled) {
+  background: #dbeafe;
+}
+.open-win-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #16a34a;
+  margin-right: 4px;
+}

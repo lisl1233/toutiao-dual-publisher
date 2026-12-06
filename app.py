@@ -52,8 +52,10 @@ from core.image_provider import (
 from core.toutiao_analytics import fetch_account_analytics, load_analytics_store
 from core.toutiao_publisher import (
     deliver_to_toutiao,
+    get_open_home_accounts,
     get_saved_session_info,
     has_saved_session,
+    open_account_home_persistent,
     open_account_login_browser,
 )
 
@@ -124,6 +126,7 @@ def _build_state_response(settings: Dict[str, Any]) -> Dict[str, Any]:
         "account_sessions": {acc_id: has_saved_session(acc_id) for acc_id in acc_ids},
         "account_session_details": {acc_id: get_saved_session_info(acc_id) for acc_id in acc_ids},
         "analytics": analytics_store.get("accounts", {}),
+        "open_home_accounts": get_open_home_accounts(),
     }
 
 
@@ -273,6 +276,21 @@ async def api_parse_file(
 
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+
+
+@app.post("/api/accounts/{account_id}/open-home")
+async def api_open_account_home(account_id: str) -> Dict[str, Any]:
+    settings = load_settings()
+    if account_id not in settings.get("accounts", {}):
+        raise HTTPException(status_code=400, detail="未找到该账号配置")
+    try:
+        res = await open_account_home_persistent(account_id, settings, log_fn=push_log)
+        return {**res, **_build_state_response(load_settings())}
+    except Exception as exc:
+        push_log(f"打开账号后台主页失败: {exc}")
+        raise HTTPException(status_code=500, detail=str(exc))
 
 
 @app.post("/api/accounts/{account_id}/login")

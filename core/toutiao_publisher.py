@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import asynccontextmanager
 import base64
 import html
 import json
@@ -17,6 +18,155 @@ TOUTIAO_LOGIN_URL = (
     "?redirect_url=JTJGcHJvZmlsZV92NCUyRmdyYXBoaWMlMkZwdWJsaXNo"
 )
 TOUTIAO_PUBLISH_URL = "https://mp.toutiao.com/profile_v4/graphic/publish"
+
+TOUTIAO_HOME_INDEX_URL = "https://mp.toutiao.com/profile_v4/index"
+
+_ACTIVE_CONTEXTS: Dict[str, Dict[str, Any]] = {}
+
+
+def get_open_home_accounts() -> List[str]:
+    alive: List[str] = []
+    stale: List[str] = []
+    for acc_id, info in list(_ACTIVE_CONTEXTS.items()):
+        ctx = info.get("ctx")
+        try:
+            if ctx and len(ctx.pages) > 0 and any(not pg.is_closed() for pg in ctx.pages):
+                alive.append(acc_id)
+            else:
+                stale.append(acc_id)
+        except Exception:
+            stale.append(acc_id)
+    for s in stale:
+        _ACTIVE_CONTEXTS.pop(s, None)
+    return alive
+
+
+def get_reusable_active_context(account_id: str) -> Optional[Any]:
+    if account_id in get_open_home_accounts():
+        return _ACTIVE_CONTEXTS[account_id].get("ctx")
+    return None
+
+
+@asynccontextmanager
+async def acquire_account_browser_context(
+    account_id: str,
+    settings: Dict[str, Any],
+    log_fn: Optional[Callable[[str], None]] = None,
+    close_temp_page: bool = False,
+):
+    from playwright.async_api import async_playwright
+
+    reused_ctx = get_reusable_active_context(account_id)
+    if reused_ctx is not None:
+        if log_fn:
+            log_fn("检测到该账号后台主页窗口已处于开启状态，直接在当前独立窗口新建标签页操作...")
+        temp_page = await reused_ctx.new_page()
+        await temp_page.bring_to_front()
+        try:
+            yield reused_ctx, temp_page, True
+        finally:
+            if close_temp_page and not temp_page.is_closed():
+                try:
+                    await temp_page.close()
+                except Exception:
+                    pass
+    else:
+        async with async_playwright() as p:
+            ctx = await _launch_toutiao_context(p, account_id, settings, log_fn=log_fn)
+            try:
+                page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+                yield ctx, page, False
+            finally:
+                try:
+                    await ctx.close()
+                except Exception:
+                    pass
+
+
+async def open_account_home_persistent(
+    account_id: str,
+    settings: Dict[str, Any],
+    log_fn: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Any]:
+    """打开指定账号的独立指纹浏览器并常驻停留在创作者后台主页，供用户自由进行作者认证、资料更新、提现或评论管理。"""
+    from playwright.async_api import async_playwright
+
+    def log(msg: str) -> None:
+        if log_fn:
+            log_fn(msg)
+
+    account_name = settings.get("accounts", {}).get(account_id, {}).get("name", account_id)
+
+    existing_ctx = get_reusable_active_context(account_id)
+    if existing_ctx is not None:
+        try:
+            open_pages = [pg for pg in existing_ctx.pages if not pg.is_closed()]
+            target_pg = open_pages[0] if open_pages else await existing_ctx.new_page()
+            await target_pg.bring_to_front()
+            if "mp.toutiao.com" not in (target_pg.url or ""):
+                await target_pg.goto(TOUTIAO_HOME_INDEX_URL, wait_until="domcontentloaded", timeout=40000)
+            log(f"【{account_name}】独立后台窗口已在运行中，已为你置顶唤起！")
+            return {"account_id": account_id, "status": "focused_existing"}
+        except Exception:
+            _ACTIVE_CONTEXTS.pop(account_id, None)
+
+    ready_evt = asyncio.Event()
+    launch_err: List[str] = []
+
+    async def _keep_alive_worker() -> None:
+        pw = await async_playwright().start()
+        ctx = None
+        try:
+            ctx = await _launch_toutiao_context(pw, account_id, settings, log_fn=log)
+            _ACTIVE_CONTEXTS[account_id] = {"pw": pw, "ctx": ctx}
+            page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+            log(f"已打开【{account_name}】创作者后台主页！窗口保持常驻不自动关闭，办完作者认证或资料修改后直接点右上角关闭即可。")
+            ready_evt.set()
+
+            await page.goto(TOUTIAO_HOME_INDEX_URL, wait_until="domcontentloaded", timeout=45000)
+
+            closed_evt = asyncio.Event()
+            ctx.on("close", lambda *_: closed_evt.set())
+
+            recorded_login = False
+            while not closed_evt.is_set():
+                await asyncio.sleep(1.5)
+                live_pages = [pg for pg in ctx.pages if not pg.is_closed()]
+                if not live_pages:
+                    break
+                if not recorded_login:
+                    ok, uname = await _is_truly_logged_in(ctx, live_pages[0])
+                    if ok:
+                        _save_verified_session(account_id, uname)
+                        recorded_login = True
+                        if uname:
+                            log(f"已自动同步【{account_name}】最新登录状态（昵称：{uname}）。")
+        except Exception as exc:
+            if not ready_evt.is_set():
+                launch_err.append(str(exc))
+                ready_evt.set()
+            else:
+                log(f"【{account_name}】后台窗口提示: {exc}")
+        finally:
+            _ACTIVE_CONTEXTS.pop(account_id, None)
+            if ctx is not None:
+                try:
+                    await ctx.close()
+                except Exception:
+                    pass
+            try:
+                await pw.stop()
+            except Exception:
+                pass
+            if not launch_err:
+                log(f"【{account_name}】创作者后台窗口已关闭，所有修改与登录态已自动保存。")
+
+    asyncio.create_task(_keep_alive_worker())
+    await ready_evt.wait()
+    if launch_err:
+        raise RuntimeError(launch_err[0])
+    return {"account_id": account_id, "status": "opened"}
+
 
 AUTH_COOKIE_NAMES = {"sessionid", "sessionid_ss", "sid_tt"}
 
@@ -236,10 +386,8 @@ async def open_account_login_browser(
     account_name = settings.get("accounts", {}).get(account_id, {}).get("name", account_id)
     log(f"正在打开【{account_name}】独立指纹浏览器环境，请在弹出的窗口中用今日头条/抖音 App 扫码登录...")
 
-    async with async_playwright() as p:
-        ctx = await _launch_toutiao_context(p, account_id, settings, log_fn=log)
-        try:
-            page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+    async with acquire_account_browser_context(account_id, settings, log_fn=log, close_temp_page=True) as (ctx, page, _):
+        if True:
             await page.goto(TOUTIAO_LOGIN_URL, wait_until="domcontentloaded", timeout=45000)
             await asyncio.sleep(2.5)
 
@@ -270,11 +418,6 @@ async def open_account_login_browser(
 
             if not logged_in:
                 _clear_verified_session(account_id)
-        finally:
-            try:
-                await ctx.close()
-            except Exception:
-                pass
 
     return {
         "account_id": account_id,
@@ -514,10 +657,8 @@ async def deliver_to_toutiao(
 
     log(f"正在启动【{account_name}】独立指纹隔离环境...")
 
-    async with async_playwright() as p:
-        ctx = await _launch_toutiao_context(p, account_id, settings, log_fn=log)
-        try:
-            page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+    async with acquire_account_browser_context(account_id, settings, log_fn=log, close_temp_page=False) as (ctx, page, is_reused_win):
+        if True:
             log("正在打开今日头条图文发布后台 (mp.toutiao.com)...")
             await page.goto(TOUTIAO_PUBLISH_URL, wait_until="domcontentloaded", timeout=50000)
             await asyncio.sleep(random.uniform(2.6, 3.6))
@@ -651,12 +792,14 @@ async def deliver_to_toutiao(
             _LAST_DELIVER_RECORD["account_id"] = account_id
             _LAST_DELIVER_RECORD["timestamp"] = time.time()
 
-            if keep_browser_open:
+            if keep_browser_open and not is_reused_win:
                 log("已为你保留浏览器窗口 25 秒（方便你现场预览排版或选择定时发布；也可随时手动关闭窗口）...")
                 for _ in range(25):
                     if page.is_closed():
                         break
                     await asyncio.sleep(1.0)
+            elif is_reused_win:
+                log("投递页已在当前常驻后台窗口的新标签页中保留，你可以随时切换查看！")
 
             return {
                 "status": final_status,
@@ -664,8 +807,3 @@ async def deliver_to_toutiao(
                 "account_name": account_name,
                 "url": page.url if not page.is_closed() else TOUTIAO_PUBLISH_URL,
             }
-        finally:
-            try:
-                await ctx.close()
-            except Exception:
-                pass
