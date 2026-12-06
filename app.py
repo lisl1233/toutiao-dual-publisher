@@ -49,6 +49,7 @@ from core.image_provider import (
     generate_single_image,
     populate_article_images,
 )
+from core.toutiao_analytics import fetch_account_analytics, load_analytics_store
 from core.toutiao_publisher import (
     deliver_to_toutiao,
     get_saved_session_info,
@@ -117,10 +118,12 @@ async def serve_index() -> HTMLResponse:
 
 def _build_state_response(settings: Dict[str, Any]) -> Dict[str, Any]:
     acc_ids = list(settings.get("accounts", {}).keys())
+    analytics_store = load_analytics_store()
     return {
         "settings": settings,
         "account_sessions": {acc_id: has_saved_session(acc_id) for acc_id in acc_ids},
         "account_session_details": {acc_id: get_saved_session_info(acc_id) for acc_id in acc_ids},
+        "analytics": analytics_store.get("accounts", {}),
     }
 
 
@@ -686,6 +689,52 @@ async def api_deliver(req: DeliverRequest) -> Dict[str, Any]:
     except Exception as exc:
         push_log(f"投递头条失败: {exc}")
         raise HTTPException(status_code=500, detail=str(exc))
+
+
+
+
+@app.get("/api/analytics")
+async def api_get_analytics() -> Dict[str, Any]:
+    return load_analytics_store()
+
+
+@app.post("/api/accounts/{account_id}/sync-analytics")
+async def api_sync_account_analytics(account_id: str) -> Dict[str, Any]:
+    settings = load_settings()
+    if account_id not in settings.get("accounts", {}):
+        raise HTTPException(status_code=400, detail="未找到该账号配置")
+    try:
+        snapshot = await fetch_account_analytics(account_id, settings, log_fn=push_log)
+        return {"snapshot": snapshot, **_build_state_response(load_settings())}
+    except Exception as exc:
+        push_log(f"同步账号数据出错: {exc}")
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/api/analytics/sync-all")
+async def api_sync_all_analytics() -> Dict[str, Any]:
+    settings = load_settings()
+    acc_ids = [aid for aid in settings.get("accounts", {}).keys() if has_saved_session(aid)]
+    if not acc_ids:
+        raise HTTPException(status_code=400, detail="当前没有已扫码登录的账号，请先完成扫码绑定后再同步数据。")
+
+    push_log(f"开始顺序巡检 {len(acc_ids)} 个已登录头条号的今日阅读、点赞与收益数据...")
+    synced: List[str] = []
+    errors: List[str] = []
+    for idx, aid in enumerate(acc_ids):
+        if idx > 0:
+            push_log("防关联缓冲：等待 3 秒后切换下一个账号独立指纹环境...")
+            await asyncio.sleep(3.0)
+        try:
+            await fetch_account_analytics(aid, settings, log_fn=push_log)
+            synced.append(aid)
+        except Exception as exc:
+            err_msg = f"{aid}: {exc}"
+            errors.append(err_msg)
+            push_log(f"巡检异常 ({err_msg})")
+
+    push_log(f"全部已登录账号数据巡检完毕（成功 {len(synced)} 个，异常 {len(errors)} 个）！")
+    return {"synced": synced, "errors": errors, **_build_state_response(load_settings())}
 
 
 @app.post("/api/git-pull")

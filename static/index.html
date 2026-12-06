@@ -36,6 +36,71 @@
       <div id="accountsGrid" class="accounts-grid"></div>
     </section>
 
+    <!-- Daily Account Data & Earnings Dashboard -->
+    <section id="analyticsPanel" class="panel">
+      <div class="section-header">
+        <div>
+          <span class="step-pill">每日复盘</span>
+          <h2>多账号阅读量、点赞与收益看板</h2>
+        </div>
+        <div class="header-right-tools">
+          <button type="button" id="btnSyncCurrentAnalytics" class="btn btn-sm btn-outline">🔄 同步当前选中号数据</button>
+          <button type="button" id="btnSyncAllAnalytics" class="btn btn-sm btn-primary">🚀 一键巡检全部已登录号</button>
+          <button type="button" id="btnToggleAnalyticsBody" class="btn btn-sm btn-ghost">收起 / 展开</button>
+        </div>
+      </div>
+
+      <div id="analyticsBody">
+        <div class="kpi-strip">
+          <div class="kpi-card">
+            <span class="kpi-label">全部账号总浏览 / 阅读量</span>
+            <span class="kpi-value" id="kpiTotalViews">0</span>
+            <span class="kpi-sub" id="kpiSubViews">昨日阅读合计：0 ｜ 总展现：0</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">全部账号获赞与粉丝</span>
+            <span class="kpi-value" id="kpiTotalLikes">0</span>
+            <span class="kpi-sub" id="kpiSubFans">全部账号总粉丝：0</span>
+          </div>
+          <div class="kpi-card highlight">
+            <span class="kpi-label">最近收益合计（昨日 / 近期）</span>
+            <span class="kpi-value" id="kpiRecentIncome">¥0.00</span>
+            <span class="kpi-sub" id="kpiSubRecentIncome">近7日/本月合计：¥0.00</span>
+          </div>
+          <div class="kpi-card highlight">
+            <span class="kpi-label">历史累计总收益</span>
+            <span class="kpi-value" id="kpiCumulativeIncome">¥0.00</span>
+            <span class="kpi-sub" id="kpiSubWithdrawable">可提现余额合计：¥0.00</span>
+          </div>
+        </div>
+
+        <div class="analytics-table-wrap">
+          <table class="analytics-table">
+            <thead>
+              <tr>
+                <th>头条账号 / 昵称</th>
+                <th>粉丝数</th>
+                <th>昨日阅读 / 总浏览(阅读)</th>
+                <th>点赞互动</th>
+                <th>昨日收益 / 近期收益</th>
+                <th>累计收益 (可提现)</th>
+                <th>最近同步 & 操作</th>
+              </tr>
+            </thead>
+            <tbody id="analyticsTableBody"></tbody>
+          </table>
+        </div>
+
+        <div id="recentArticlesDrawer" class="recent-articles-drawer hidden">
+          <h4>
+            <span id="recentArticlesTitle">近期发布作品表现明细</span>
+            <button type="button" id="btnCloseArticlesDrawer" class="btn btn-sm btn-ghost">关闭明细 ✕</button>
+          </h4>
+          <div id="recentArticlesList"></div>
+        </div>
+      </div>
+    </section>
+
     <!-- Step 2: Input Deep Research Document -->
     <section class="panel">
       <div class="section-header">

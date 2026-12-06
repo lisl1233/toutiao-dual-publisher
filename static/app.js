@@ -3,6 +3,8 @@ const state = {
   settings: null,
   sessions: {},
   sessionDetails: {},
+  analytics: {},
+  expandedAnalyticsAcc: null,
   currentUploadToken: "",
   currentEmbeddedImages: 0,
   currentTableCount: 0,
@@ -47,11 +49,13 @@ function applyServerState(data) {
   state.settings = data.settings;
   state.sessions = data.account_sessions || {};
   state.sessionDetails = data.account_session_details || {};
+  if (data.analytics) state.analytics = data.analytics;
   const accIds = Object.keys(state.settings?.accounts || {});
   if (accIds.length > 0 && !state.settings.accounts[state.selectedAccount]) {
     state.selectedAccount = accIds[0];
   }
   renderAccountsUI();
+  renderAnalyticsDashboard();
   syncSettingsForm();
 }
 
@@ -86,6 +90,201 @@ function updatePrimaryActionButtonLabel() {
   }
   if ($("btnCopyGeminiPrompt")) {
     $("btnCopyGeminiPrompt").textContent = `📋 复制【${curName}】Gemini 网页改写指令`;
+  }
+}
+
+
+function formatCnNum(val) {
+  const n = Number(val || 0);
+  if (n >= 100000000) return (n / 100000000).toFixed(2) + "亿";
+  if (n >= 10000) return (n / 10000).toFixed(2) + "万";
+  return Math.round(n).toLocaleString("zh-CN");
+}
+
+function formatMoney(val) {
+  return "¥" + Number(val || 0).toFixed(2);
+}
+
+function renderAnalyticsDashboard() {
+  if (!state.settings || !$("analyticsTableBody")) return;
+  const accountsMap = state.settings.accounts || {};
+  const accEntries = Object.entries(accountsMap);
+
+  let sumViewsTotal = 0;
+  let sumViewsYest = 0;
+  let sumImps = 0;
+  let sumLikes = 0;
+  let sumFans = 0;
+  let sumIncYest = 0;
+  let sumIncRecent = 0;
+  let sumIncCum = 0;
+  let sumWithdraw = 0;
+
+  const tbody = $("analyticsTableBody");
+  tbody.innerHTML = "";
+
+  accEntries.forEach(([accId, acc]) => {
+    const snap = state.analytics?.[accId] || null;
+    const uname = snap?.username || state.sessionDetails?.[accId]?.username || "";
+    const isLogged = Boolean(state.sessions[accId]);
+
+    if (snap) {
+      sumViewsTotal += Number(snap.views_total || 0);
+      sumViewsYest += Number(snap.views_yesterday || 0);
+      sumImps += Number(snap.impressions || 0);
+      sumLikes += Number(snap.likes || 0);
+      sumFans += Number(snap.fans || 0);
+      sumIncYest += Number(snap.income_yesterday || 0);
+      sumIncRecent += Number(snap.income_recent || 0);
+      sumIncCum += Number(snap.income_cumulative || 0);
+      sumWithdraw += Number(snap.withdrawable || 0);
+    }
+
+    const tr = document.createElement("tr");
+    const nickTag = uname ? ` <span class="muted-small">(${escapeHtml(uname)})</span>` : "";
+    const updatedStr = snap?.updated_at ? snap.updated_at.slice(5, 16) : (isLogged ? "尚未同步" : "未扫码登录");
+    const artCount = (snap?.recent_articles || []).length;
+
+    tr.innerHTML = `
+      <td><strong>${escapeHtml(acc.name)}</strong>${nickTag}</td>
+      <td>${snap ? formatCnNum(snap.fans) : "--"}</td>
+      <td>
+        <span class="num-strong">${snap ? formatCnNum(snap.views_yesterday) : "--"}</span>
+        <span class="muted-small"> / 总 ${snap ? formatCnNum(snap.views_total) : "--"}</span>
+      </td>
+      <td><span class="num-strong">${snap ? formatCnNum(snap.likes) : "--"}</span></td>
+      <td>
+        <span class="money-val">${snap ? formatMoney(snap.income_yesterday) : "--"}</span>
+        <span class="muted-small"> / 近期 ${snap ? formatMoney(snap.income_recent) : "--"}</span>
+      </td>
+      <td>
+        <span class="money-val">${snap ? formatMoney(snap.income_cumulative) : "--"}</span>
+        ${snap && snap.withdrawable > 0 ? `<span class="muted-small"> (可提 ${formatMoney(snap.withdrawable)})</span>` : ""}
+      </td>
+      <td>
+        <div class="img-btn-row">
+          <span class="muted-small">${escapeHtml(updatedStr)}</span>
+          <button type="button" class="btn btn-sm btn-secondary" data-sync-acc="${escapeHtml(accId)}">同步</button>
+          ${artCount > 0 ? `<button type="button" class="btn btn-sm btn-ghost" data-view-arts="${escapeHtml(accId)}">文章(${artCount})</button>` : ""}
+        </div>
+      </td>
+    `;
+    tbody.appendChild(tr);
+  });
+
+  $("kpiTotalViews").textContent = formatCnNum(sumViewsTotal);
+  $("kpiSubViews").textContent = `昨日阅读合计：${formatCnNum(sumViewsYest)} ｜ 总展现：${formatCnNum(sumImps)}`;
+  $("kpiTotalLikes").textContent = formatCnNum(sumLikes);
+  $("kpiSubFans").textContent = `全部账号总粉丝：${formatCnNum(sumFans)}`;
+  $("kpiRecentIncome").textContent = formatMoney(sumIncYest);
+  $("kpiSubRecentIncome").textContent = `近期/本月收益合计：${formatMoney(sumIncRecent)}`;
+  $("kpiCumulativeIncome").textContent = formatMoney(sumIncCum);
+  $("kpiSubWithdrawable").textContent = `可提现余额合计：${formatMoney(sumWithdraw)}`;
+
+  tbody.querySelectorAll("[data-sync-acc]").forEach((btn) => {
+    btn.addEventListener("click", () => syncSingleAccountAnalytics(btn.getAttribute("data-sync-acc"), btn));
+  });
+
+  tbody.querySelectorAll("[data-view-arts]").forEach((btn) => {
+    btn.addEventListener("click", () => showRecentArticlesForAccount(btn.getAttribute("data-view-arts")));
+  });
+
+  if (state.expandedAnalyticsAcc && state.analytics?.[state.expandedAnalyticsAcc]) {
+    showRecentArticlesForAccount(state.expandedAnalyticsAcc);
+  }
+}
+
+function showRecentArticlesForAccount(accId) {
+  const snap = state.analytics?.[accId];
+  const arts = snap?.recent_articles || [];
+  if (!arts.length) return;
+  state.expandedAnalyticsAcc = accId;
+  const accName = state.settings?.accounts?.[accId]?.name || accId;
+  $("recentArticlesTitle").textContent = `【${accName}】近期发布作品阅读与互动明细（最新 ${arts.length} 篇）`;
+  const listEl = $("recentArticlesList");
+  listEl.innerHTML = "";
+  arts.forEach((a) => {
+    const row = document.createElement("div");
+    row.className = "recent-art-row";
+    row.innerHTML = `
+      <span>📄 ${escapeHtml(a.title)}</span>
+      <span class="recent-art-metrics">
+        <span>展现 <strong>${escapeHtml(a.impressions)}</strong></span>
+        <span>阅读 <strong>${escapeHtml(a.views)}</strong></span>
+        <span>点赞 <strong>${escapeHtml(a.likes)}</strong></span>
+        <span>评论 <strong>${escapeHtml(a.comments)}</strong></span>
+      </span>
+    `;
+    listEl.appendChild(row);
+  });
+  $("recentArticlesDrawer").classList.remove("hidden");
+}
+
+async function syncSingleAccountAnalytics(accId, btnEl) {
+  const orig = btnEl ? btnEl.textContent : "";
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = "同步中...";
+  }
+  try {
+    const res = await fetch(`/api/accounts/${accId}/sync-analytics`, { method: "POST" });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "数据同步失败");
+    applyServerState(data);
+    if ((data.snapshot?.recent_articles || []).length > 0) {
+      showRecentArticlesForAccount(accId);
+    }
+  } catch (err) {
+    alert("同步数据失败：" + err.message);
+  } finally {
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.textContent = orig;
+    }
+  }
+}
+
+function bindAnalyticsEvents() {
+  if ($("btnSyncCurrentAnalytics")) {
+    $("btnSyncCurrentAnalytics").addEventListener("click", () => {
+      syncSingleAccountAnalytics(state.selectedAccount, $("btnSyncCurrentAnalytics"));
+    });
+  }
+
+  if ($("btnSyncAllAnalytics")) {
+    $("btnSyncAllAnalytics").addEventListener("click", async () => {
+      const btn = $("btnSyncAllAnalytics");
+      btn.disabled = true;
+      const orig = btn.textContent;
+      btn.textContent = "正在顺序巡检各号...";
+      try {
+        const res = await fetch("/api/analytics/sync-all", { method: "POST" });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "批量巡检失败");
+        applyServerState(data);
+        if (data.errors && data.errors.length > 0) {
+          alert(`巡检完成（成功 ${data.synced.length} 个，异常 ${data.errors.length} 个）：\n` + data.errors.join("\n"));
+        }
+      } catch (err) {
+        alert(err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = orig;
+      }
+    });
+  }
+
+  if ($("btnToggleAnalyticsBody")) {
+    $("btnToggleAnalyticsBody").addEventListener("click", () => {
+      $("analyticsBody").classList.toggle("hidden");
+    });
+  }
+
+  if ($("btnCloseArticlesDrawer")) {
+    $("btnCloseArticlesDrawer").addEventListener("click", () => {
+      state.expandedAnalyticsAcc = null;
+      $("recentArticlesDrawer").classList.add("hidden");
+    });
   }
 }
 
@@ -908,6 +1107,7 @@ function bindModalEvents() {
 
 window.addEventListener("DOMContentLoaded", async () => {
   bindAccountModalEvents();
+  bindAnalyticsEvents();
   bindDocumentInputEvents();
   bindRewriteAndDeliverEvents();
   bindModalEvents();
